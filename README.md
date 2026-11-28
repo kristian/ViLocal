@@ -496,6 +496,53 @@ actions:
 
 These entities are disabled by default in Home Assistant, along with Firmware Version and Lifetime Motor Steps.
 
+### Thermostat Groups in Home Assistant
+
+In the ViCare app, a room has one heating control even when it has several radiator thermostats. ViLocal leaves room grouping to Home Assistant templates so you can still control each thermostat individually if needed.
+
+ViLocal provides a blueprint that recreates the ViCare room control in Home Assistant. A blueprint is a reusable setup that you fill in with your own devices. Choose the thermostats in one room, then reuse the same blueprint with a different list for another room. See [how Home Assistant blueprints work](https://www.home-assistant.io/docs/blueprint/).
+
+The room thermostat displays the averages of the available temperature, humidity, and target temperature readings. It also lets you set a new target for every thermostat in the room once you [enable thermostat writes in ViLocal](#5-optional-enable-thermostat-writes).
+
+#### Create the room climate control
+
+The blueprint requires Template Climate, which first shipped in [Home Assistant 2026.10](https://www.home-assistant.io/blog/2026/10/07/release-202610/).
+
+Open **Settings → Automations & scenes → Blueprints → Import Blueprint** and paste this URL.
+
+```text
+https://github.com/kristian/ViLocal/blob/main/thermostat_group_blueprint.yaml
+```
+
+For a local checkout, or if the importer reports **Unsupported domain**, copy the blueprint file to `blueprints/template/kristian/thermostat_group_blueprint.yaml` under your Home Assistant configuration directory.
+
+> [!NOTE]
+> You can import the blueprint in Home Assistant's UI. Creating the room thermostat from it still requires a `use_blueprint` entry in `configuration.yaml`, as shown in [Home Assistant's guide to using template blueprints](https://www.home-assistant.io/integrations/template/#using-blueprints).
+
+Add the example below to `configuration.yaml`. If you already have a `template:` section, append the list entry there. Use the path shown during import if you changed the filename, replace the entity IDs with your own, and use a distinct `unique_id` for each room.
+
+```yaml
+template:
+  - use_blueprint:
+      path: kristian/thermostat_group_blueprint.yaml
+      input:
+        climate_entities:
+          - climate.vilocal_thermostat_bathroom_window
+          - climate.vilocal_thermostat_bathroom_towels
+    name: Bathroom Heating
+    unique_id: vilocal_bathroom_heating
+```
+
+When updating an existing setup, rename the blueprint input from `thermostats` to `climate_entities` in `configuration.yaml`.
+
+Restart Home Assistant to load the room thermostat.
+
+#### Create the room switches
+
+From **Helpers → Create helper → Group → Switch group**, create one group with the thermostats' **External Window Open** switches and another with their **Child Lock** switches. Enable each thermostat's Child Lock entity first. Toggling either group controls all its member switches.
+
+Leave **All entities** off so the group shows as on when any member is on. Leave **Hide members** off to keep the individual switches visible. For more about these options, see [Home Assistant's guide to switch groups](https://www.home-assistant.io/integrations/group/#binary-sensor-light-and-switch-groups).
+
 ### Thermostat Valve Positions
 
 - Valve Position shows how far the radiator valve is open. Target Valve Position shows the opening the thermostat is aiming for and is disabled by default in Home Assistant.

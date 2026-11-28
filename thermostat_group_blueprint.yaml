@@ -1,0 +1,51 @@
+blueprint:
+  name: ViLocal Thermostat Group
+  description: >-
+    Control a room's ViLocal radiator thermostats together and average their reported temperature and humidity.
+    For Home Assistant installations using Celsius.
+  domain: template
+  homeassistant:
+    min_version: "2026.10.0"
+  input:
+    climate_entities:
+      name: Climate entities
+      description: Select the ViLocal climate entities for the room's radiator thermostats.
+      selector:
+        entity:
+          multiple: true
+          filter:
+            - domain: climate
+              integration: mqtt
+
+variables:
+  climate_entities: !input climate_entities
+
+climate:
+  hvac_modes: "{{ ['heat'] }}"
+  hvac_mode: "{{ 'heat' }}"
+  set_hvac_mode: []
+  temperature_unit: "°C"
+  min_temperature: 8
+  max_temperature: 30
+  target_temperature_step: 0.5
+  precision: 0.1
+  current_temperature: >-
+    {{ climate_entities | map('state_attr', 'current_temperature')
+       | select('is_number') | map('float') | reject('lt', -273.15)
+       | list | average(default=none) }}
+  current_humidity: >-
+    {{ climate_entities | map('state_attr', 'current_humidity')
+       | select('is_number') | map('float') | select('ge', 0) | select('le', 100)
+       | list | average(default=none) | round(0, default=none) }}
+  target_temperature: >-
+    {{ climate_entities | map('state_attr', 'temperature')
+       | select('is_number') | map('float') | list | average(default=none) }}
+  hvac_action: >-
+    {% set actions = climate_entities | map('state_attr', 'hvac_action') | list %}
+    {{ 'heating' if 'heating' in actions else 'idle' }}
+  set_temperature:
+    - action: climate.set_temperature
+      target:
+        entity_id: !input climate_entities
+      data:
+        temperature: "{{ temperature }}"
