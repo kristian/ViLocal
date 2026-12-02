@@ -611,6 +611,7 @@ if (passThrough) {
       stateFile: config.active_sniffing?.token_state_file,
       networkKey: config.network_key,
       log: logger,
+      writeWithoutResponse: config.active_sniffing?.write_without_response ?? false,
       // every frame, including resends, goes to ember-sniff; the command pipe stays a pure data channel: one hex frame per line
       transmit: (frame, { label, attempt, attempts, nwkCounter, macSeqNo, nwkSeqNo, dst16, nextHop, viaParent, lastPollMs }) => {
         const route = viaParent
@@ -680,6 +681,7 @@ if (passThrough) {
         passThroughOutput.pending ? passThroughOutput.once('open', logOpen) : logOpen();
       }
       passThroughOutput.on('error', error => logger.warn(`Active sniffing: transport ${passThroughOutput === stdout ? 'stdout' : config.pass_through_commands} failed: ${error.message}`));
+      activeSniffer.writeWithoutResponse && logger.info('Active sniffing: writing with Write Attributes No Response and no APS ACK request; a captured relay is the only delivery evidence');
       passThroughWrite = async message => {
         if (!message.addr) {
           logger.warn(`Command message for device with EUI ${message.formattedEui} cannot be sent via active sniffing because the NWK address is missing in the address table. In case the device exists the address table will update automatically.`);
@@ -694,7 +696,8 @@ if (passThrough) {
           return;
         }
         const { value, mfgCode } = resolved;
-        const { payload } = attributeCommand('write', clusterId, attrId, await nextZclSeqNo(), value, { mfgCode });
+        const { payload } = attributeCommand('write', clusterId, attrId, await nextZclSeqNo(), value,
+          { mfgCode, noResponse: activeSniffer.writeWithoutResponse });
         // builds, transmits and follows the frame's delivery, resending it if a parent could not deliver it
         await activeSniffer.send({
           addr: message.addr,

@@ -493,9 +493,14 @@ pass_through_format = "active-sniffing"
 token_file = "router_tokens_backup.nvm3"
 # optional: keep ViLocal's state in a separate file instead (defaults to token_file)
 # token_state_file = "router_tokens_backup.nvm3"
+# optional: writes the thermostats do not answer (see below)
+# write_without_response = false
 ```
 
 - `token_file` is the backup you just created. ViLocal keeps it up to date with every command it sends, so a restart continues where ViLocal stopped and the file is always ready to hand back to Ember Router. To leave the backup itself unchanged, set `token_state_file` to a separate file; ViLocal then keeps its state there.
+- `write_without_response` is optional and defaults to `false`.
+  - **Default:** ViLocal writes the way the ViCare gateway does, and each thermostat confirms the write. The confirmation is addressed to the sniffing adapter, which cannot answer, so the network repeats it a few times after each write.
+  - **`true`:** the thermostats send nothing back to the adapter. A write is then only confirmed by the thermostat's own report or display. A thermostat that rejects such a write may still report an error, which ViLocal logs.
 - `pass_through_commands` must be a **FIFO path** (not `true`): `start.sh` starts a single `ember-sniff` that sends the commands from that FIFO and captures into `named_pipe`.
 
 Launch with a single adapter. `start.sh` starts one `ember-sniff` for both capturing and sending, and adds its `--send` option for you:

@@ -71,6 +71,7 @@ const NWK_FC = { discovery: 0, proto_version: 2, type: 0, end_device_initiator: 
 const NWK_RADIUS = 30;
 const APS_FCF = Buffer.from([0x40]); // Data, unicast, ACK req, no APS security
 const APS_FC = { ext_header: false, ack_req: true, security: false, ack_format: false, delivery: 0, type: 0 };
+const APS_FCF_NO_ACK = Buffer.from([0x00]); // the same, without requesting an APS ACK
 const SEC_SCF = Buffer.from([0x28]); // key id 1 (network key), extended nonce
 const SEC_CONTROL = { verified_fc: 0, ext_nonce: true, key_id: 1, sec_level: 0 };
 
@@ -84,9 +85,10 @@ function uint16le(value) {
 // `zcl` is a parsed zbee_zcl object (from zbtk) — e.g. the output of parsing the
 // payload that attribute-commands.js already produces for the router path.
 // `dst16` is the NWK destination and `nextHop` the MAC destination (both
-// on-wire), e.g. the parent router of a sleepy end device.
+// on-wire), e.g. the parent router of a sleepy end device. `apsAckRequest`
+// asks the device for an APS ACK (as the coordinator does).
 export function buildFrame({ identity, dst16, nextHop = dst16, zcl, cluster, profile, networkKey,
-  nwkCounter, apsCounter, keySeqno = 0, macSeqNo, nwkSeqNo, destinationEndpoint = 1, sourceEndpoint = 1 }) {
+  nwkCounter, apsCounter, keySeqno = 0, macSeqNo, nwkSeqNo, destinationEndpoint = 1, sourceEndpoint = 1, apsAckRequest = true }) {
   const frame = {
     fcf: MAC_FCF, fc: { ...MAC_FC },
     seq_no: macSeqNo & 0xff,
@@ -106,7 +108,7 @@ export function buildFrame({ identity, dst16, nextHop = dst16, zcl, cluster, pro
         key_seqno: keySeqno & 0xff
       },
       zbee_aps: {
-        fcf: APS_FCF, fc: { ...APS_FC },
+        fcf: apsAckRequest ? APS_FCF : APS_FCF_NO_ACK, fc: { ...APS_FC, ack_req: apsAckRequest },
         dst: destinationEndpoint,
         cluster: uint16le(cluster),
         profile: uint16le(profile),
@@ -142,7 +144,10 @@ const NWK_STATUS = ['no route available', 'tree link failure', 'non-tree link fa
   'many-to-one route failure', 'address conflict', 'verify addresses', 'PAN identifier update',
   'network address update', 'bad frame counter', 'bad key sequence number', 'unknown command'];
 const ZCL_STATUS = { 0x00: 'SUCCESS', 0x01: 'FAILURE', 0x7e: 'NOT_AUTHORIZED', 0x80: 'MALFORMED_COMMAND', 0x81: 'UNSUP_COMMAND',
+  0x82: 'UNSUP_GENERAL_COMMAND', 0x83: 'UNSUP_MANUF_CLUSTER_COMMAND', 0x84: 'UNSUP_MANUF_GENERAL_COMMAND',
   0x86: 'UNSUPPORTED_ATTRIBUTE', 0x87: 'INVALID_VALUE', 0x88: 'READ_ONLY', 0x89: 'INSUFFICIENT_SPACE', 0x8d: 'INVALID_DATA_TYPE' };
+// a Write Attributes No Response (0x05) payload: Occupied Heating Setpoint = 20.00 C
+const WRITE_NO_RESPONSE_PROBE = '1000051200' + '29d007';
 const formatStatus = (code, names) => `0x${code.toString(16).padStart(2, '0')} (${names[code] ?? 'unknown'})`;
 
 const DELIVERY_TIMEOUT_MS = 12_000; // longer than a parent holds a frame for its sleepy child (≈ 7.7 s), plus a poll
@@ -170,11 +175,29 @@ const REJECTED_STATUS = new Set([0x11, 0x12]); // bad frame counter, bad key seq
  * carrying the same APS counter and ZCL payload, so the device's APS duplicate
  * rejection drops it should an earlier copy have arrived after all; the
  * supported writes set absolute values, so even a late duplicate is harmless.
+ *
+ * By default a frame requests an APS ACK, and ViLocal writes with ZCL Write
+ * Attributes, as the coordinator does. The device then replies to this adapter,
+ * which cannot acknowledge anything while sniffing, so the network retries and
+ * searches for a route to it. With `writeWithoutResponse` frames request no APS
+ * ACK and the caller writes with Write Attributes No Response (see
+ * attributeCommand's `noResponse`), so nothing is addressed to the adapter; the
+ * captured relay then is the only delivery evidence.
  */
 export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, networkKey, transmit,
-  log = { info: console.error, warn: console.warn }, resends = RESENDS, deliveryTimeoutMs = DELIVERY_TIMEOUT_MS }) {
+  log = { info: console.error, warn: console.warn }, resends = RESENDS, deliveryTimeoutMs = DELIVERY_TIMEOUT_MS, writeWithoutResponse = false }) {
   if (!tokenFile) {
     throw new Error('active sniffing requires a "token_file" (the adapter\'s NVM3 token backup).');
+  }
+  if (typeof writeWithoutResponse !== 'boolean') {
+    throw new TypeError('active sniffing "write_without_response" must be true or false.');
+  }
+  if (writeWithoutResponse) {
+    try {
+      zclFromPayload(WRITE_NO_RESPONSE_PROBE);
+    } catch {
+      throw new Error('active sniffing "write_without_response" requires zbtk 3.2.1 or later (Write Attributes No Response).');
+    }
   }
   const key = Buffer.isBuffer(networkKey)
     ? networkKey
@@ -267,7 +290,8 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
     await reserved;
     const frame = buildFrame({
       identity, dst16: command.dst16, nextHop, zcl: command.zcl, cluster: command.cluster, profile: command.profile, networkKey: key,
-      nwkCounter: useNwk, apsCounter: command.apsCounter, macSeqNo: useMacSeqNo, nwkSeqNo: useNwkSeqNo, destinationEndpoint: command.endpoint
+      nwkCounter: useNwk, apsCounter: command.apsCounter, macSeqNo: useMacSeqNo, nwkSeqNo: useNwkSeqNo, destinationEndpoint: command.endpoint,
+      apsAckRequest: !writeWithoutResponse
     });
     submitted = submitted.filter(sent => now - sent.at < TRACE_MS);
     submitted.push({ command, nwkCounter: useNwk, macSeqNo: useMacSeqNo, nwkSeqNo: useNwkSeqNo, nextHop, at: now });
@@ -328,6 +352,7 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
 
   return {
     identity,
+    writeWithoutResponse,
     // Build one frame for a ZCL payload, without transmitting it or following its delivery.
     async build(command, now = Date.now()) {
       return buildAttempt(createCommand(command, false), now);
@@ -443,6 +468,11 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
           sent = submitted.findLast(sent => sent.command.zclSeqNo === zcl.cmd.tsn && nwk.src.equals(sent.command.dst16));
           detail = `: write status ${formatStatus(zcl.status[0], ZCL_STATUS)}, ZCL sequence number ${zcl.cmd.tsn}`;
           sent && settle(sent.command); // delivered; a rejection is the device's final answer
+        } else if (zcl?.cmd?.id?.[0] === 0x0b && Buffer.isBuffer(zcl.status)) { // Default Response, e.g. an error for a write without response
+          sent = submitted.findLast(sent => sent.command.zclSeqNo === zcl.cmd.tsn && nwk.src.equals(sent.command.dst16));
+          const command = Buffer.isBuffer(zcl.cmd.id_rsp) ? ` to ZCL command 0x${zcl.cmd.id_rsp.toString('hex')}` : '';
+          detail = `: default response status ${formatStatus(zcl.status[0], ZCL_STATUS)}${command}, ZCL sequence number ${zcl.cmd.tsn}`;
+          sent && settle(sent.command);
         } else if (type === 'APS_ACK' && aps?.counter !== undefined) {
           sent = submitted.findLast(sent => sent.command.apsCounter === aps.counter && nwk.src.equals(sent.command.dst16));
           detail = `: APS counter ${aps.counter}`;

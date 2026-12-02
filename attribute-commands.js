@@ -3,11 +3,15 @@ import { parse } from 'zbtk/parse';
 import { data } from 'zbtk/type';
 import { parseDeviceKey } from './device-key.js';
 
-export function attributeCommand(action, clusterId, attrId, seqNo, value, { mfgCode } = {}) {
-  const cmdId = action === 'read' ? 0x00 : 0x02;
+// `noResponse` writes with Write Attributes No Response (0x05) instead of Write
+// Attributes (0x02), with default responses disabled, so the device answers
+// nothing (only an error may still cause a Default Response).
+export function attributeCommand(action, clusterId, attrId, seqNo, value, { mfgCode, noResponse = false } = {}) {
+  const noRsp = action === 'write' && noResponse;
+  const cmdId = action === 'read' ? 0x00 : (noRsp ? 0x05 : 0x02);
   const hdr = mfgCode === undefined
     ? Buffer.from([0x10, seqNo, cmdId, 0, 0])
-    : Buffer.from([0x04, mfgCode & 0xff, mfgCode >> 8, seqNo, cmdId, 0, 0]);
+    : Buffer.from([noRsp ? 0x14 : 0x04, mfgCode & 0xff, mfgCode >> 8, seqNo, cmdId, 0, 0]);
   hdr.writeUInt16LE(attrId, hdr.length - 2);
 
   let payload = hdr, written;

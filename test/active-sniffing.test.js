@@ -456,6 +456,79 @@ test('observe reports a route discovery for this adapter once', async () => {
   assert.equal(sniffer.observe(rreq(PARENT)), undefined); // rebroadcast by a router
 });
 
+// --- write without response ---
+const WRITE_NO_RSP_ZCL = '104205120029d007'; // Write Attributes No Response: setpoint 20.00 C, ZCL sequence number 0x42
+const zbtkWritesWithoutResponse = (() => {
+  try {
+    zclFromPayload(WRITE_NO_RSP_ZCL);
+    return true;
+  } catch {
+    return false;
+  }
+})();
+
+test('buildFrame requests an APS ACK by default and can leave it out', () => {
+  pk(TEST_KEY);
+  const identity = readIdentity(parseTokenBackup(backupHex()));
+  const frame = apsAckRequest => parse(buildFrame({
+    identity, dst16: CHILD, zcl: zclFromPayload(SETPOINT_ZCL), cluster: 0x0201, profile: 260, networkKey: TEST_KEY,
+    nwkCounter: 1, apsCounter: 1, macSeqNo: 1, nwkSeqNo: 1, ...(apsAckRequest === undefined ? {} : { apsAckRequest })
+  }), 'wpan').zbee_nwk.zbee_aps;
+  assert.equal(frame().fc.ack_req, true);
+  assert.equal(frame(false).fc.ack_req, false);
+  assert.equal(frame(false).fcf.toString('hex'), '00');
+  assert.ok(frame(false).zbee_zcl, 'frame did not decrypt');
+});
+
+test('write_without_response must be a boolean', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'vilocal-'));
+  const file = join(dir, 'tokens.nvm3');
+  await writeFile(file, backupHex());
+  await assert.rejects(createActiveSniffer({ tokenFile: file, networkKey: TEST_KEY, writeWithoutResponse: 'yes' }),
+    { name: 'TypeError', message: /"write_without_response" must be true or false/ });
+  assert.equal((await createActiveSniffer({ tokenFile: file, networkKey: TEST_KEY })).writeWithoutResponse, false);
+});
+
+test('write_without_response refuses a zbtk without Write Attributes No Response', { skip: zbtkWritesWithoutResponse && 'the installed zbtk supports it' }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'vilocal-'));
+  const file = join(dir, 'tokens.nvm3');
+  await writeFile(file, backupHex());
+  await assert.rejects(createActiveSniffer({ tokenFile: file, networkKey: TEST_KEY, writeWithoutResponse: true }), /requires zbtk 3.2.1 or later/);
+});
+
+test('write_without_response sends Write Attributes No Response without an APS ACK request; a relay settles it', { skip: !zbtkWritesWithoutResponse && 'requires zbtk 3.2.1 or later' }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'vilocal-'));
+  const file = join(dir, 'tokens.nvm3');
+  await writeFile(file, backupHex());
+  const sent = [];
+  const sniffer = await createActiveSniffer({
+    tokenFile: file, networkKey: TEST_KEY, writeWithoutResponse: true, deliveryTimeoutMs: 30, transmit: (frame, info) => sent.push(info), log: { info() {}, warn() {} }
+  });
+  assert.equal(sniffer.writeWithoutResponse, true);
+  sniffer.observe(poll);
+  const first = await sniffer.send({ ...SEND, payload: WRITE_NO_RSP_ZCL });
+  pk(TEST_KEY);
+  const aps = parse(first.frame, 'wpan').zbee_nwk.zbee_aps;
+  assert.equal(aps.fc.ack_req, false);
+  assert.equal(aps.zbee_zcl.cmd.id[0], 0x05);
+  assert.equal(aps.zbee_zcl.attrs[0].value, 2000);
+  sniffer.observe(relayOf(first));
+  await sleep(100);
+  assert.equal(sent.length, 1);
+});
+
+test('observe decodes a Default Response for a sent frame and settles it', async () => {
+  const { sniffer, sent } = await sendingSniffer({ deliveryTimeoutMs: 30 });
+  await sniffer.send(SEND);
+  const defaultRsp = toUs('ZCL_CMD_DEFAULT_RSP', {
+    zbee_aps: { counter: 9, zbee_zcl: { cmd: { tsn: 0x42, id: Buffer.from([0x0b]), id_rsp: Buffer.from([0x05]) }, status: Buffer.from([0x82]) } }
+  });
+  assert.equal(sniffer.observe(defaultRsp),
+    'Active sniffing: frame with NWK frame counter 7266: captured ZCL_CMD_DEFAULT_RSP from 0x1234 addressed to this adapter 0xbbaa: default response status 0x82 (UNSUP_GENERAL_COMMAND) to ZCL command 0x05, ZCL sequence number 66 (MAC 0x5678 -> 0xbbaa)');
+  await sleep(100);
+  assert.equal(sent.length, 1); // the device answered: no resend
+});
+
 test('concurrent builds never share a frame counter or sequence number', async () => {
   const { sniffer } = await freshSniffer({ nonce: 0 }); // zero-initialized counter (offline fixture only)
   const built = await Promise.all([1, 2, 3].map(() => sniffer.build({ addr: CHILD_ADDR, payload: SETPOINT_ZCL, cluster: 0x0201 })));

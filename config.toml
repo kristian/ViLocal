@@ -53,6 +53,12 @@ ember_zcl_seq_file = ".ember-zcl-seq"
 # leaves token_file unchanged: once it exists, ViLocal resumes from it, never below token_file.
 # token_state_file = "router_tokens_backup.nvm3"
 #
+# by default ViLocal writes the way the ViCare gateway does, and each thermostat confirms the write. the
+# confirmation is addressed to the sniffing adapter, which cannot answer, so the network repeats it a few
+# times after each write. set to true so the thermostats send nothing back; a write is then only confirmed
+# by the thermostat's own report or display.
+# write_without_response = false
+#
 # for a single adapter set pass_through_commands above to a FIFO path (not true): start.sh then starts one
 # ember-sniff that sends the commands from that FIFO and captures into named_pipe.
 
