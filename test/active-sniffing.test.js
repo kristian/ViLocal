@@ -289,13 +289,13 @@ async function until(predicate, what, ms = 2_000) {
   }
 }
 
-async function sendingSniffer({ deliveryTimeoutMs = 10_000, nonce = 7266, aps = 3 } = {}) {
+async function sendingSniffer({ deliveryTimeoutMs = 10_000, nonce = 7266, aps = 3, readAfterWrite } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'vilocal-'));
   const file = join(dir, 'tokens.nvm3');
   await writeFile(file, backupHex({ nonce, aps }));
   const sent = [], logs = [];
   const sniffer = await createActiveSniffer({
-    tokenFile: file, networkKey: TEST_KEY, deliveryTimeoutMs,
+    tokenFile: file, networkKey: TEST_KEY, deliveryTimeoutMs, readAfterWrite,
     transmit: (frame, info) => sent.push(info), log: { info: line => logs.push(line), warn: line => logs.push(line) }
   });
   return { file, sniffer, sent, logs };
@@ -562,6 +562,79 @@ test('observe decodes a Default Response for a sent frame and settles it', async
     'Active sniffing: frame with NWK frame counter 7266: captured ZCL_CMD_DEFAULT_RSP from 0x1234 addressed to this adapter 0xbbaa: default response status 0x82 (UNSUP_GENERAL_COMMAND) to ZCL command 0x05, ZCL sequence number 66 (MAC 0x5678 -> 0xbbaa)');
   await sleep(100);
   assert.equal(sent.length, 1); // the device answered: no resend
+});
+
+// --- read_after_write: a delivered write is read back, as Vitoconnect does ---
+const READ_ZCL = '104300' + '1200'; // Read Attributes of the setpoint, ZCL sequence number 0x43
+const readRsp = (tsn, attrs) => toUs('ZCL_CMD_READ_ATTR_RSP', { seqno: 12, zbee_aps: { counter: 10, zbee_zcl: { cmd: { tsn, id: Buffer.from([0x01]) }, attrs } } });
+
+test('read_after_write must be a boolean and defaults to true', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'vilocal-'));
+  const file = join(dir, 'tokens.nvm3');
+  await writeFile(file, backupHex());
+  await assert.rejects(createActiveSniffer({ tokenFile: file, networkKey: TEST_KEY, readAfterWrite: 'no' }),
+    { name: 'TypeError', message: /"read_after_write" must be true or false/ });
+  assert.equal((await createActiveSniffer({ tokenFile: file, networkKey: TEST_KEY })).readAfterWrite, true);
+});
+
+test('a delivered write is read back once, through the same parent; the read response settles the read', async () => {
+  const { sniffer, sent, logs } = await sendingSniffer({ deliveryTimeoutMs: 30 });
+  sniffer.observe(poll);
+  let reads = 0;
+  const write = await sniffer.send({ ...SEND, readBack: async () => (reads++, READ_ZCL) });
+  await sleep(10);
+  assert.equal(sent.length, 1); // not before the write is delivered
+  sniffer.observe(relayOf(write));
+  await until(() => sent.length === 2, 'the read-back');
+  const read = sent[1];
+  assert.equal(read.label, 'read-back of 0x0201/0x0012 for the test device');
+  assert.equal(read.nextHop.toString('hex'), PARENT.toString('hex'));
+  assert.equal(read.apsCounter, write.apsCounter + 1); // a command of its own
+  pk(TEST_KEY);
+  const aps = parse(read.frame, 'wpan').zbee_nwk.zbee_aps;
+  assert.deepEqual([aps.cluster.toString('hex'), aps.dst, aps.fc.ack_req, aps.zbee_zcl.cmd.id[0], aps.zbee_zcl.cmd.tsn, aps.zbee_zcl.attrs[0].id.toString('hex')],
+    ['0102', 1, true, 0x00, 0x43, '1200']);
+
+  assert.equal(sniffer.observe(readRsp(0x43, [{ id: Buffer.from([0x12, 0x00]), status: Buffer.from([0x00]), value: 2000 }])),
+    'Active sniffing: frame with NWK frame counter 7267: captured ZCL_CMD_READ_ATTR_RSP from 0x1234 addressed to this adapter 0xbbaa: read 0x0012 = 2000, ZCL sequence number 67 (MAC 0x5678 -> 0xbbaa)');
+  await sleep(100);
+  assert.equal(sent.length, 2); // both settled: no resend, no second read
+  assert.equal(reads, 1);
+  assert.deepEqual(logs, []);
+});
+
+test('a write that is superseded or given up is not read back, and a read never supersedes a write', async () => {
+  const { sniffer, sent, logs } = await sendingSniffer({ deliveryTimeoutMs: 30 });
+  const readBack = async () => READ_ZCL;
+  await sniffer.send({ ...SEND, label: '21.0', readBack });
+  await sniffer.send({ ...SEND, payload: '104402120029d007', label: '20.0', readBack });
+  await sniffer.send({ ...SEND, payload: READ_ZCL, label: 'a read' }); // pending alongside the newer write
+  await until(() => logs.some(line => line.includes('giving up on 20.0')) && logs.some(line => line.includes('giving up on a read')), 'giving up');
+  await sleep(100);
+  assert.deepEqual(logs.filter(line => line.includes('superseded')), ['Active sniffing: no longer resending 21.0: superseded by a newer write']);
+  assert.equal(sent.filter(info => info.label === '20.0').length, 3); // the read did not stop the write's resends
+  assert.ok(!sent.some(info => info.label.startsWith('read-back')));
+});
+
+test('with read_after_write = false a delivered write is not read back', async () => {
+  const { sniffer, sent } = await sendingSniffer({ deliveryTimeoutMs: 30, readAfterWrite: false });
+  const write = await sniffer.send({ ...SEND, readBack: async () => READ_ZCL });
+  sniffer.observe(relayOf(write));
+  await sleep(100);
+  assert.deepEqual(sent.map(info => info.label), [SEND.label]);
+});
+
+test('observe decodes a Read Attributes Response as zbtk parses it, including failed records', async () => {
+  const { sniffer } = await freshSniffer();
+  await sniffer.build({ addr: CHILD_ADDR, payload: READ_ZCL, cluster: 0x0201 }, 1_000);
+  pk(TEST_KEY);
+  const child = { src16: CHILD, src64: Buffer.from('8877665544332211', 'hex'), panId: PAN };
+  const readRsp = parse(buildFrame({ // setpoint 0x0012 = 2000, then 0x4003 unsupported
+    identity: child, dst16: US, nextHop: US, zcl: zclFromPayload('184301' + '1200' + '00' + '29' + 'd007' + '0340' + '86'), cluster: 0x0201, profile: 260,
+    networkKey: TEST_KEY, nwkCounter: 5, apsCounter: 9, macSeqNo: 1, nwkSeqNo: 2
+  }), 'wpan');
+  assert.equal(sniffer.observe({ packet: readRsp, type: getPacketType(readRsp) }, 2_000),
+    'Active sniffing: frame with NWK frame counter 7266: captured ZCL_CMD_READ_ATTR_RSP from 0x1234 addressed to this adapter 0xbbaa: read 0x0012 = 2000, 0x4003 status 0x86 (UNSUPPORTED_ATTRIBUTE), ZCL sequence number 67 (MAC 0x1234 -> 0xbbaa)');
 });
 
 test('concurrent builds never share a frame counter or sequence number', async () => {

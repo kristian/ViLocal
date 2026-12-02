@@ -495,12 +495,17 @@ token_file = "router_tokens_backup.nvm3"
 # token_state_file = "router_tokens_backup.nvm3"
 # optional: writes the thermostats do not answer (see below)
 # write_without_response = false
+# optional: read each written value back (see below)
+# read_after_write = true
 ```
 
 - `token_file` is the backup you just created. ViLocal keeps it up to date with every command it sends, so a restart continues where ViLocal stopped and the file is always ready to hand back to Ember Router. To leave the backup itself unchanged, set `token_state_file` to a separate file; ViLocal then keeps its state there.
 - `write_without_response` is optional and defaults to `false`.
   - **Default:** ViLocal writes the way the ViCare gateway does, and each thermostat confirms the write. The confirmation is addressed to the sniffing adapter, which cannot answer, so the network repeats it a few times after each write.
-  - **`true`:** the thermostats send nothing back to the adapter. A write is then only confirmed by the thermostat's own report or display. A thermostat that rejects such a write may still report an error, which ViLocal logs.
+  - **`true`:** the thermostats do not confirm writes. A write then only shows in the read-back, the thermostat's own report or its display. A thermostat that rejects such a write may still report an error, which ViLocal logs.
+- `read_after_write` is optional and defaults to `true`.
+  - **Default:** once a write arrives, ViLocal reads the value back, as the ViCare gateway does, and publishes the value the thermostat answers with. The answer is addressed to the sniffing adapter as well, so the network repeats it a few times.
+  - **`false`:** ViLocal does not read written values back. Together with `write_without_response = true`, the thermostats then send nothing back to the adapter.
 - `pass_through_commands` must be a **FIFO path** (not `true`): `start.sh` starts a single `ember-sniff` that sends the commands from that FIFO and captures into `named_pipe`.
 
 Launch with a single adapter. `start.sh` starts one `ember-sniff` for both capturing and sending, and adds its `--send` option for you:

@@ -55,9 +55,15 @@ ember_zcl_seq_file = ".ember-zcl-seq"
 #
 # by default ViLocal writes the way the ViCare gateway does, and each thermostat confirms the write. the
 # confirmation is addressed to the sniffing adapter, which cannot answer, so the network repeats it a few
-# times after each write. set to true so the thermostats send nothing back; a write is then only confirmed
-# by the thermostat's own report or display.
+# times after each write. set to true so the thermostats do not confirm writes; a write then only shows in
+# the read-back (see below), the thermostat's own report or its display.
 # write_without_response = false
+#
+# like the ViCare gateway, ViLocal reads each written attribute back once the write arrived, so the thermostat
+# answers with the value it actually uses. the answer is addressed to the sniffing adapter as well, so the
+# network repeats it a few times. set to false to skip the read; with write_without_response = true as well,
+# the thermostats send nothing back to the adapter.
+# read_after_write = true
 #
 # for a single adapter set pass_through_commands above to a FIFO path (not true): start.sh then starts one
 # ember-sniff that sends the commands from that FIFO and captures into named_pipe.

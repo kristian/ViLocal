@@ -107,8 +107,8 @@ export function formatShortAddr(onWire) {
   return `0x${Buffer.from(onWire).reverse().toString('hex')}`;
 }
 
-// Zigbee PRO Network Status command codes, and the ZCL status codes a Write
-// Attributes Response can carry, to name them in diagnostics.
+// Zigbee PRO Network Status command codes, and the ZCL status codes a Write or
+// Read Attributes Response can carry, to name them in diagnostics.
 const NWK_STATUS = ['no route available', 'tree link failure', 'non-tree link failure', 'low battery level',
   'no routing capacity', 'no indirect capacity', 'indirect transaction expiry', 'target device unavailable',
   'target address unallocated', 'parent link failure', 'validate route', 'source route failure',
@@ -154,14 +154,22 @@ const REJECTED_STATUS = new Set([0x11, 0x12]); // bad frame counter, bad key seq
  * ACK and the caller writes with Write Attributes No Response (see
  * attributeCommand's `noResponse`), so nothing is addressed to the adapter; the
  * captured relay then is the only delivery evidence.
+ *
+ * With `readAfterWrite` (the default), a write sent with a `readBack` is followed
+ * by a Read Attributes of the same attributes once the capture shows it
+ * delivered, as Vitoconnect does after each write. The read is a command of its
+ * own, resent like a write; the captured response is published like any other.
  */
 export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, networkKey, transmit,
-  log = { info: console.error, warn: console.warn }, resends = RESENDS, deliveryTimeoutMs = DELIVERY_TIMEOUT_MS, writeWithoutResponse = false }) {
+  log = { info: console.error, warn: console.warn }, resends = RESENDS, deliveryTimeoutMs = DELIVERY_TIMEOUT_MS, writeWithoutResponse = false, readAfterWrite = true }) {
   if (!tokenFile) {
     throw new Error('active sniffing requires a "token_file" (the adapter\'s NVM3 token backup).');
   }
   if (typeof writeWithoutResponse !== 'boolean') {
     throw new TypeError('active sniffing "write_without_response" must be true or false.');
+  }
+  if (typeof readAfterWrite !== 'boolean') {
+    throw new TypeError('active sniffing "read_after_write" must be true or false.');
   }
   if (writeWithoutResponse) {
     try {
@@ -235,11 +243,14 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
   function createCommand({ addr, payload, cluster, profile = PROFILE_HA, endpoint = 1, label, apsAckRequest = !writeWithoutResponse }, tracked) {
     const dst16 = Buffer.from(addr).reverse();
     const zcl = zclFromPayload(payload);
-    // commands writing the same attributes of the same device endpoint supersede each other
-    const target = [dst16.toString('hex'), cluster, endpoint, ...(zcl.attrs ?? []).map(attr => attr.id?.toString('hex'))].join('/');
+    // commands of the same kind (e.g. writes) for the same attributes of the same device endpoint supersede
+    // each other, so a read never stops a write from being resent
+    const target = [dst16.toString('hex'), cluster, endpoint, zcl.cmd?.id?.toString('hex'),
+      ...(zcl.attrs ?? []).map(attr => attr.id?.toString('hex'))].join('/');
     return {
       dst16, zcl, zclSeqNo: zcl.cmd?.tsn, cluster, profile, endpoint, apsAckRequest, tracked, target, attempts: 0,
-      label: label ?? `ZCL payload for ${formatShortAddr(dst16)}`
+      label: label ?? `ZCL payload for ${formatShortAddr(dst16)}`,
+      delivered: Promise.withResolvers() // resolves with whether the capture showed the command delivered
     };
   }
 
@@ -275,10 +286,12 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
     };
   }
 
-  function settle(command) {
+  // `delivered`: the capture showed the command arriving (else it was superseded, given up or refused)
+  function settle(command, delivered = false) {
     command.settled = true;
     pending.delete(command);
     clearTimeout(command.timer);
+    command.delivered.resolve(delivered);
   }
 
   async function attempt(command) {
@@ -311,6 +324,39 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
     attempt(command).catch(error => log.warn(`Active sniffing: could not resend ${command.label}: ${error.message}`));
   }
 
+  // Build one frame for a ZCL payload, hand it to `transmit` and follow its
+  // delivery, resending as described above. Resolves with the first attempt.
+  // A newer write of the same attributes supersedes a pending one, so a resend
+  // can never overwrite a newer value with an older one. No counter orders
+  // writes: a resend needs a new NWK frame counter (NWK security is checked hop
+  // by hop, and the next hop may already have accepted the old one before the
+  // frame expired), APS duplicate rejection only drops a recently received
+  // identical APS counter, and the ZCL sequence number only matches responses.
+  // `readBack` resolves to the payload of the Read Attributes sent once the
+  // write is delivered (with `readAfterWrite`), so a resent write never arrives
+  // after its read.
+  async function send({ readBack, ...command }) {
+    if (typeof transmit !== 'function') {
+      throw new Error('active sniffing requires a transmit function to send frames.');
+    }
+    const newer = createCommand(command, true);
+    for (const older of pending) {
+      if (older.target === newer.target) {
+        settle(older);
+        log.info(`Active sniffing: no longer resending ${older.label}: superseded by a newer write`);
+      }
+    }
+    pending.add(newer);
+    const first = await attempt(newer);
+    if (readBack && readAfterWrite) {
+      const label = `read-back of ${newer.label}`;
+      newer.delivered.promise
+        .then(async delivered => delivered && send({ ...command, payload: await readBack(), label }))
+        .catch(error => log.warn(`Active sniffing: could not send the ${label}: ${error.message}`));
+    }
+    return first;
+  }
+
   // report a captured frame once, however often it is retransmitted or relayed
   function firstReport(key, now) {
     for (const [reportedKey, at] of reported) {
@@ -326,6 +372,7 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
   return {
     identity,
     writeWithoutResponse,
+    readAfterWrite,
     // Resolves once the capture delivers its first packet: the adapter is then
     // sniffing, so a frame handed to the transport goes on air right away.
     capturing: capturing.promise,
@@ -333,29 +380,7 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
     async build(command, now = Date.now()) {
       return buildAttempt(createCommand(command, false), now);
     },
-
-    // Build one frame for a ZCL payload, hand it to `transmit` and follow its
-    // delivery, resending as described above. Resolves with the first attempt.
-    // A newer write of the same attributes supersedes a pending one, so a resend
-    // can never overwrite a newer value with an older one. No counter orders
-    // writes: a resend needs a new NWK frame counter (NWK security is checked hop
-    // by hop, and the next hop may already have accepted the old one before the
-    // frame expired), APS duplicate rejection only drops a recently received
-    // identical APS counter, and the ZCL sequence number only matches responses.
-    async send(command) {
-      if (typeof transmit !== 'function') {
-        throw new Error('active sniffing requires a transmit function to send frames.');
-      }
-      const newer = createCommand(command, true);
-      for (const older of pending) {
-        if (older.target === newer.target) {
-          settle(older);
-          log.info(`Active sniffing: no longer resending ${older.label}: superseded by a newer write`);
-        }
-      }
-      pending.add(newer);
-      return attempt(newer);
-    },
+    send,
 
     // Inspect one captured packet (a zbtk cap filter context). Learns the parents
     // of sleepy end devices from their polls, and returns a diagnostic line when
@@ -367,8 +392,9 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
     // - the frame relayed by another node, identified by our NWK source and NWK
     //   sequence number (the next hop accepted its network security),
     // - any frame addressed to this adapter, decoding a Network Status code, a
-    //   Write Attributes Response status and an APS ACK's counter. Retransmissions
-    //   of the same frame (same NWK source and sequence number) are reported once,
+    //   Write Attributes Response status, the attributes of a Read Attributes
+    //   Response and an APS ACK's counter. Retransmissions of the same frame
+    //   (same NWK source and sequence number) are reported once,
     // - a route discovery for this adapter (it cannot answer while sniffing).
     // A relay or a reply settles the command of a sent frame, and so does a MAC
     // ACK for a frame sent straight to its destination; a Network Status the next
@@ -405,7 +431,7 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
           sent.acked = true;
           if (sent.nextHop.equals(sent.command.dst16)) {
             // sent straight to its destination: no relay will follow, and replies may not be solicited
-            settle(sent.command);
+            settle(sent.command, true);
             return `${label(sent)}: captured a MAC ACK with its MAC sequence number ${sent.macSeqNo} (destination ${formatShortAddr(sent.nextHop)} likely received it)`;
           }
           return `${label(sent)}: captured a MAC ACK with its MAC sequence number ${sent.macSeqNo} (next hop ${formatShortAddr(sent.nextHop)} likely received it)`;
@@ -422,7 +448,7 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
         const sent = submitted.find(sent => !sent.relayed && sent.nwkSeqNo === nwk.seqno && nwk.dst.equals(sent.command.dst16));
         if (sent) {
           sent.relayed = true;
-          settle(sent.command);
+          settle(sent.command, true);
           return `${label(sent)}: relayed by ${formatShortAddr(wpan.src16)} to ${formatShortAddr(wpan.dst16 ?? [])} (the next hop accepted its network security)`;
         }
       } else if (cmd?.id?.[0] === 0x01 && Buffer.isBuffer(cmd.route?.dest) && cmd.route.dest.equals(identity.src16)) { // Route Request
@@ -450,16 +476,23 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
         } else if (zcl?.cmd?.id?.[0] === 0x04 && Buffer.isBuffer(zcl.status)) { // Write Attributes Response
           sent = submitted.findLast(sent => sent.command.zclSeqNo === zcl.cmd.tsn && nwk.src.equals(sent.command.dst16));
           detail = `: write status ${formatStatus(zcl.status[0], ZCL_STATUS)}, ZCL sequence number ${zcl.cmd.tsn}`;
-          sent && settle(sent.command); // delivered; a rejection is the device's final answer
+          sent && settle(sent.command, true); // delivered; a rejection is the device's final answer
+        } else if (zcl?.cmd?.id?.[0] === 0x01 && Array.isArray(zcl.attrs)) { // Read Attributes Response
+          sent = submitted.findLast(sent => sent.command.zclSeqNo === zcl.cmd.tsn && nwk.src.equals(sent.command.dst16));
+          const records = zcl.attrs.map(attr => `${formatShortAddr(attr.id ?? [])} ${attr.status?.[0]
+            ? `status ${formatStatus(attr.status[0], ZCL_STATUS)}`
+            : `= ${Buffer.isBuffer(attr.value) ? `0x${Buffer.from(attr.value).reverse().toString('hex')}` : attr.value}`}`);
+          detail = `: read ${records.join(', ')}, ZCL sequence number ${zcl.cmd.tsn}`;
+          sent && settle(sent.command, true);
         } else if (zcl?.cmd?.id?.[0] === 0x0b && Buffer.isBuffer(zcl.status)) { // Default Response, e.g. an error for a write without response
           sent = submitted.findLast(sent => sent.command.zclSeqNo === zcl.cmd.tsn && nwk.src.equals(sent.command.dst16));
           const command = Buffer.isBuffer(zcl.cmd.id_rsp) ? ` to ZCL command 0x${zcl.cmd.id_rsp.toString('hex')}` : '';
           detail = `: default response status ${formatStatus(zcl.status[0], ZCL_STATUS)}${command}, ZCL sequence number ${zcl.cmd.tsn}`;
-          sent && settle(sent.command);
+          sent && settle(sent.command, true);
         } else if (type === 'APS_ACK' && aps?.counter !== undefined) {
           sent = submitted.findLast(sent => sent.command.apsCounter === aps.counter && nwk.src.equals(sent.command.dst16));
           detail = `: APS counter ${aps.counter}`;
-          sent && settle(sent.command);
+          sent && settle(sent.command, true);
         }
         return `${sent ? `${label(sent)}: c` : 'Active sniffing: c'}aptured ${type} from ${formatShortAddr(nwk.src)} addressed to this adapter ${formatShortAddr(identity.src16)}${detail} (MAC ${formatShortAddr(wpan.src16 ?? [])} -> ${formatShortAddr(wpan.dst16 ?? [])})`;
       }

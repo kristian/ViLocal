@@ -613,6 +613,7 @@ if (passThrough) {
       networkKey: config.network_key,
       log: logger,
       writeWithoutResponse: config.active_sniffing?.write_without_response ?? false,
+      readAfterWrite: config.active_sniffing?.read_after_write ?? true,
       // every frame, including resends, goes to ember-sniff; the command pipe stays a pure data channel: one hex frame per line
       transmit: (frame, { label, attempt, attempts, nwkCounter, macSeqNo, nwkSeqNo, dst16, nextHop, viaParent, lastPollMs }) => {
         const route = viaParent
@@ -683,6 +684,7 @@ if (passThrough) {
       }
       passThroughOutput.on('error', error => logger.warn(`Active sniffing: transport ${passThroughOutput === stdout ? 'stdout' : config.pass_through_commands} failed: ${error.message}`));
       activeSniffer.writeWithoutResponse && logger.info('Active sniffing: writing with Write Attributes No Response and no APS ACK request; a captured relay is the only delivery evidence');
+      activeSniffer.readAfterWrite && logger.info('Active sniffing: reading each written attribute back once the write is delivered, as Vitoconnect does');
       // keep the adapter's router identity alive at Vitoconnect (start.sh --router-keepalive MINUTES)
       const keepaliveSeconds = parseKeepaliveSeconds(env.VILOCAL_ROUTER_KEEPALIVE_SECONDS);
       if (keepaliveSeconds) {
@@ -726,7 +728,9 @@ if (passThrough) {
           payload,
           cluster: clusterId,
           endpoint: message.endpoint ?? 1,
-          label: `${message.cluster}/${message.attribute} for ${message.formattedEui}`
+          label: `${message.cluster}/${message.attribute} for ${message.formattedEui}`,
+          // read the attribute back once the write is delivered (read_after_write)
+          readBack: async () => attributeCommand('read', clusterId, attrId, await nextZclSeqNo(), undefined, { mfgCode }).payload
         });
       };
       break;
