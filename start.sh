@@ -2,7 +2,8 @@
 set -euo pipefail
 
 usage() {
-  echo 'Usage: start.sh [-v|--verbose] CAPTURE [ARGS...] or start.sh [-v|--verbose] [--shared-adapter [--router-keepalive MINUTES]] {--forward WRITER [ARGS...] | --router EMBER_ROUTER [ARGS...]} -- CAPTURE [ARGS...]'
+  echo 'Usage: start.sh [-v|--verbose] [--router-keepalive MINUTES] CAPTURE [ARGS...] or start.sh [-v|--verbose] [--shared-adapter [--router-keepalive MINUTES]] {--forward WRITER [ARGS...] | --router EMBER_ROUTER [ARGS...]} -- CAPTURE [ARGS...]'
+  echo '(--router-keepalive without --shared-adapter requires pass_through_format = "active-sniffing")'
 }
 
 die() {
@@ -119,7 +120,12 @@ if [[ "$PASS_THROUGH_FORMAT" == active-sniffing ]] && ((${#FORWARD_CMD[@]})); th
 fi
 
 if ((KEEPALIVE_MINUTES > 0)) && ! $SHARED; then
-  die '--router-keepalive requires --shared-adapter with --forward or --router.'
+  if [[ "$PASS_THROUGH_FORMAT" == active-sniffing && -n "$COMMAND_FIFO" ]] && ((${#ROUTER_CMD[@]} + ${#FORWARD_CMD[@]} == 0)); then
+    # actively sniffing, ViLocal sends the keepalive itself through the capture process
+    export VILOCAL_ROUTER_KEEPALIVE_SECONDS=$((KEEPALIVE_MINUTES * 60))
+  else
+    die '--router-keepalive requires --shared-adapter with --forward or --router, or pass_through_format = "active-sniffing".'
+  fi
 fi
 
 if $SHARED && [[ ! "$(config_value optimistic_climate_control)" =~ ^true[[:space:]]*(#.*)?$ ]]; then

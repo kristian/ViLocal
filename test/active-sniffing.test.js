@@ -423,6 +423,44 @@ test('a newer write arriving while the older one still persists its counters sup
   assert.ok(sent.slice(1).every(info => info.apsCounter === newer.apsCounter && info.apsCounter !== older.apsCounter));
 });
 
+test('a MAC ACK settles a frame sent straight to its destination, not one handed to a parent', async () => {
+  const direct = await sendingSniffer({ deliveryTimeoutMs: 30 });
+  const first = await direct.sniffer.send(SEND); // no poll captured: sent straight to the device
+  assert.equal(direct.sniffer.observe({ type: 'WPAN_ACK', packet: { seq_no: first.macSeqNo } }),
+    `Active sniffing: frame with NWK frame counter 7266: captured a MAC ACK with its MAC sequence number ${first.macSeqNo} (destination 0x1234 likely received it)`);
+  await sleep(100);
+  assert.equal(direct.sent.length, 1);
+
+  const viaParent = await sendingSniffer({ deliveryTimeoutMs: 30 });
+  viaParent.sniffer.observe(poll);
+  const queued = await viaParent.sniffer.send(SEND);
+  viaParent.sniffer.observe({ type: 'WPAN_ACK', packet: { seq_no: queued.macSeqNo } }); // the parent only queued it
+  await until(() => viaParent.sent.length === 2, 'the resend');
+  viaParent.sniffer.observe(relayOf(viaParent.sent[1]));
+});
+
+test('a command can leave out the APS ACK request', async () => {
+  const { sniffer, sent } = await sendingSniffer();
+  await sniffer.send({ ...SEND, apsAckRequest: false });
+  await sniffer.send({ ...SEND, cluster: 0x0003, label: 'other cluster' }); // the default asks for an APS ACK
+  pk(TEST_KEY);
+  assert.deepEqual(sent.map(info => parse(info.frame, 'wpan').zbee_nwk.zbee_aps.fc.ack_req), [false, true]);
+  sent.forEach(info => sniffer.observe(relayOf(info)));
+});
+
+test('capturing resolves with the first captured packet', async () => {
+  const { sniffer } = await freshSniffer();
+  let resolved = false;
+  sniffer.capturing.then(() => {
+    resolved = true;
+  });
+  await sleep(10);
+  assert.equal(resolved, false);
+  sniffer.observe({ type: 'WPAN_ACK', packet: { seq_no: 1 } });
+  await sleep(0);
+  assert.equal(resolved, true);
+});
+
 test('a rejected frame counter or key is never worked around by resending', async () => {
   for (const code of [0x11, 0x12]) {
     const { sniffer, sent, logs } = await sendingSniffer({ deliveryTimeoutMs: 30 });

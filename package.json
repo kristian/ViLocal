@@ -28,6 +28,7 @@
     "/attribute-commands.js",
     "/device-key.js",
     "/localization.js",
+    "/router-keepalive.js",
     "/valve-positions.js"
   ],
   "engines": {

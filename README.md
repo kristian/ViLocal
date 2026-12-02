@@ -506,8 +506,10 @@ token_file = "router_tokens_backup.nvm3"
 Launch with a single adapter. `start.sh` starts one `ember-sniff` for both capturing and sending, and adds its `--send` option for you:
 
 ```bash
-./start.sh ember-sniff -p tcp://192.168.1.42:6638 -c 19
+./start.sh --router-keepalive 60 ember-sniff -p tcp://192.168.1.42:6638 -c 19
 ```
+
+The adapter stays registered as a router with Vitoconnect but cannot answer it while sniffing, so the ViCare app eventually shows the router as timed out. With `--router-keepalive MINUTES`, ViLocal sends the same [router keepalive](#shared-capture-and-write-adapter) as Ember Router, once capture runs and then every interval. Unlike Ember Router, it cannot answer Vitoconnect's follow-up requests. Keepalive is off by default.
 
 ViLocal sends each command a single hop. Battery-powered thermostats receive messages through a nearby router, so ViLocal hands a thermostat's command to the router it last saw the thermostat use, and sends to other devices directly. That router or device must be within direct radio range of the adapter. After startup, ViLocal needs to see some traffic from a device before it can reach it, so allow a few minutes.
 

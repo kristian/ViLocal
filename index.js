@@ -29,6 +29,7 @@ import { eui as formatEui } from 'zbtk/format';
 import { createRouterClient } from 'ember-router/client';
 import { subscribeAttributeCommands, attributeCommand } from './attribute-commands.js';
 import { createActiveSniffer, formatShortAddr } from './active-sniffing.js';
+import { keepaliveReports, parseKeepaliveSeconds, startKeepalive } from './router-keepalive.js';
 import { formatDeviceKey, parseDeviceKey } from './device-key.js';
 import { resolveLanguage, translations } from './localization.js';
 import { monitorValvePositions, valvePositionTemplates, valvePositionTopics } from './valve-positions.js';
@@ -616,7 +617,7 @@ if (passThrough) {
       transmit: (frame, { label, attempt, attempts, nwkCounter, macSeqNo, nwkSeqNo, dst16, nextHop, viaParent, lastPollMs }) => {
         const route = viaParent
           ? `MAC next hop ${formatShortAddr(nextHop)} (polling parent of ${formatShortAddr(dst16)}, last poll ${(lastPollMs / 1000).toFixed(1)} s ago)`
-          : `MAC next hop ${formatShortAddr(nextHop)} (direct, no parent poll captured yet)`;
+          : `MAC next hop ${formatShortAddr(nextHop)} (direct: no poll from ${formatShortAddr(dst16)} seen)`;
         passThroughOutput.write(frame.toString('hex') + '\n', error => {
           // diagnostics to stderr, once the frame is handed to the transport (not yet sent, nor confirmed by the device)
           if (error) {
@@ -682,6 +683,27 @@ if (passThrough) {
       }
       passThroughOutput.on('error', error => logger.warn(`Active sniffing: transport ${passThroughOutput === stdout ? 'stdout' : config.pass_through_commands} failed: ${error.message}`));
       activeSniffer.writeWithoutResponse && logger.info('Active sniffing: writing with Write Attributes No Response and no APS ACK request; a captured relay is the only delivery evidence');
+      // keep the adapter's router identity alive at Vitoconnect (start.sh --router-keepalive MINUTES)
+      const keepaliveSeconds = parseKeepaliveSeconds(env.VILOCAL_ROUTER_KEEPALIVE_SECONDS);
+      if (keepaliveSeconds) {
+        logger.info(`Active sniffing: sending the router keepalive to Vitoconnect every ${keepaliveSeconds} s, starting once capture runs`);
+        activeSniffer.capturing.then(() => startKeepalive({
+          intervalSeconds: keepaliveSeconds,
+          log: logger.warn,
+          send: async () => {
+            const [basicSeqNo, identifySeqNo] = [await nextZclSeqNo(), await nextZclSeqNo()];
+            for (const { name, clusterId, payload } of keepaliveReports(basicSeqNo, identifySeqNo)) {
+              await activeSniffer.send({
+                addr: Buffer.alloc(2), // Vitoconnect, NWK 0x0000
+                payload,
+                cluster: clusterId,
+                apsAckRequest: false, // reports with default responses disabled: nothing is sent back to the adapter
+                label: `router keepalive ${name} for Vitoconnect`
+              });
+            }
+          }
+        }));
+      }
       passThroughWrite = async message => {
         if (!message.addr) {
           logger.warn(`Command message for device with EUI ${message.formattedEui} cannot be sent via active sniffing because the NWK address is missing in the address table. In case the device exists the address table will update automatically.`);

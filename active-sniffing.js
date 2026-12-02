@@ -247,6 +247,7 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
   let submitted = []; // recently built frames (one per attempt of a command), traced through the capture
   const pending = new Set(); // tracked commands not yet settled, including ones still reserving their first frame
   const reported = new Map(); // frames already reported (retransmissions keep NWK source + sequence number)
+  const capturing = Promise.withResolvers(); // resolved by the first captured packet
 
   async function persist() {
     nonceToken.writeUInt32LE(nwkCounter >>> 0, 0);
@@ -258,14 +259,15 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
 
   // A command is one ZCL payload for one device; every attempt to deliver it is a separate frame.
   // `addr` is the destination short address buffer as held by ViLocal's address
-  // table (findDeviceAddr), i.e. the reverse of the on-wire order.
-  function createCommand({ addr, payload, cluster, profile = PROFILE_HA, endpoint = 1, label }, tracked) {
+  // table (findDeviceAddr), i.e. the reverse of the on-wire order. `apsAckRequest`
+  // overrides the default of requesting an APS ACK unless writing without response.
+  function createCommand({ addr, payload, cluster, profile = PROFILE_HA, endpoint = 1, label, apsAckRequest = !writeWithoutResponse }, tracked) {
     const dst16 = Buffer.from(addr).reverse();
     const zcl = zclFromPayload(payload);
     // commands writing the same attributes of the same device endpoint supersede each other
     const target = [dst16.toString('hex'), cluster, endpoint, ...(zcl.attrs ?? []).map(attr => attr.id?.toString('hex'))].join('/');
     return {
-      dst16, zcl, zclSeqNo: zcl.cmd?.tsn, cluster, profile, endpoint, tracked, target, attempts: 0,
+      dst16, zcl, zclSeqNo: zcl.cmd?.tsn, cluster, profile, endpoint, apsAckRequest, tracked, target, attempts: 0,
       label: label ?? `ZCL payload for ${formatShortAddr(dst16)}`
     };
   }
@@ -291,7 +293,7 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
     const frame = buildFrame({
       identity, dst16: command.dst16, nextHop, zcl: command.zcl, cluster: command.cluster, profile: command.profile, networkKey: key,
       nwkCounter: useNwk, apsCounter: command.apsCounter, macSeqNo: useMacSeqNo, nwkSeqNo: useNwkSeqNo, destinationEndpoint: command.endpoint,
-      apsAckRequest: !writeWithoutResponse
+      apsAckRequest: command.apsAckRequest
     });
     submitted = submitted.filter(sent => now - sent.at < TRACE_MS);
     submitted.push({ command, nwkCounter: useNwk, macSeqNo: useMacSeqNo, nwkSeqNo: useNwkSeqNo, nextHop, at: now });
@@ -353,6 +355,9 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
   return {
     identity,
     writeWithoutResponse,
+    // Resolves once the capture delivers its first packet: the adapter is then
+    // sniffing, so a frame handed to the transport goes on air right away.
+    capturing: capturing.promise,
     // Build one frame for a ZCL payload, without transmitting it or following its delivery.
     async build(command, now = Date.now()) {
       return buildAttempt(createCommand(command, false), now);
@@ -394,9 +399,11 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
     //   Write Attributes Response status and an APS ACK's counter. Retransmissions
     //   of the same frame (same NWK source and sequence number) are reported once,
     // - a route discovery for this adapter (it cannot answer while sniffing).
-    // A relay or a reply settles the command of a sent frame; a Network Status
-    // the next hop sends for its destination may trigger a resend (see above).
+    // A relay or a reply settles the command of a sent frame, and so does a MAC
+    // ACK for a frame sent straight to its destination; a Network Status the next
+    // hop sends for its destination may trigger a resend (see above).
     observe({ packet, type }, now = Date.now()) {
+      capturing.resolve();
       const wpan = packet?.wpan ?? packet;
       if (!wpan) {
         return undefined;
@@ -425,6 +432,11 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
         const sent = submitted.find(sent => !sent.acked && sent.macSeqNo === wpan.seq_no && now - sent.at < ACK_WINDOW_MS);
         if (sent) {
           sent.acked = true;
+          if (sent.nextHop.equals(sent.command.dst16)) {
+            // sent straight to its destination: no relay will follow, and replies may not be solicited
+            settle(sent.command);
+            return `${label(sent)}: captured a MAC ACK with its MAC sequence number ${sent.macSeqNo} (destination ${formatShortAddr(sent.nextHop)} likely received it)`;
+          }
           return `${label(sent)}: captured a MAC ACK with its MAC sequence number ${sent.macSeqNo} (next hop ${formatShortAddr(sent.nextHop)} likely received it)`;
         }
         return undefined;
