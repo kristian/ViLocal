@@ -41,7 +41,9 @@ The first step is to set-up your ZigBee sniffing hardware. This set-up is done o
 
 Depending on which [capture hardware](https://github.com/kristian/zbtk/blob/main/docs/tested-capture-devices.md) you plan on using, follow the set-up instructions provided. In my case I was first using a Ubisys Wireshark stick and later switched to an SMLIGHT SLZB-06M ethernet dongle. For both devices the set-up was quite straight forward. A major advantage of the SMLIGHT dongle, compared to the Ubisys stick is, that it can be freely placed anywhere in your house using ethernet / PoE and also the set-up does not require any drivers or manual patching of the Linux kernel. The SMLIGHT dongle is a true "out-of-the-box" solution, just make sure the device & radio firmware are up-to-date, by using the OTA update in its web UI and you are ready to go! 
 
-Install Node.js 22.12.0 or later. Check the current engine requirement in [`package.json`](package.json).
+Install [Node.js](https://nodejs.org/en/download) 22.12.0 or later, preferably an LTS version. Check the current engine requirement in [`package.json`](package.json). Any installation method from the Node.js website works. To [run ViLocal as a service](#4-run-vilocal-as-a-service), a system-wide installation is easiest, because the service runs as `root` and then finds `node` and the globally installed tools. Version managers such as nvm install Node.js for your user only.
+
+On Debian-based systems, such as Ubuntu or Raspberry Pi OS, you can install Node.js system-wide from the [NodeSource](https://github.com/nodesource/distributions) package repository:
 
 ```bash
 cd
@@ -50,25 +52,32 @@ sudo -E bash nodesource_setup.sh
 sudo apt-get install -y nodejs
 ```
 
-Verify with `node -v` and enable corepack with:
+> [!NOTE]
+> On a Raspberry Pi, use the 64-bit Raspberry Pi OS. Node.js 24 and later has no builds for 32-bit ARM, so older models such as the Raspberry Pi 1 and Zero / Zero W can't run it.
+
+Verify with `node -v`, then install and enable corepack (Node.js 25 and later no longer include it):
 
 ```bash
 node -v
+sudo npm install -g corepack
 sudo corepack enable
 ```
 
-If `corepack` is unavailable, install it with `sudo npm install -g corepack` and run `sudo corepack enable` again.
+The `npm install -g` commands in this guide use `sudo`, because a system-wide Node.js installation belongs to `root`. Running the installed tools doesn't need `sudo`. If you installed Node.js with a version manager, leave out `sudo`.
+
+> [!TIP]
+> To open a USB adapter's serial port (e.g. `/dev/ttyUSB0`) without `sudo`, your user needs to be in the `dialout` group. Add it with `sudo usermod -aG dialout "$USER"`, then log out and back in. Raspberry Pi OS already adds its default user to this group.
 
 While you are at it, also install the ZigBee Toolkit (`zbtk`), it will come in handy later:
 
 ```bash
-npm install -g zbtk
+sudo npm install -g zbtk
 ```
 
 Follow any other steps required in the [capture device list of the ZigBee Toolkit](https://github.com/kristian/zbtk/blob/main/docs/tested-capture-devices.md), for example, when using the SMLIGHT stick, we will use a CLI tool called `ember-sniff` to pipe in the required (P)CAP data into ViLocal, so install it as well:
 
 ```bash
-npm install -g ember-sniff
+sudo npm install -g ember-sniff
 ```
 
 Nice, first steps complete and you are now ready to capture first packets in your ViCare ZigBee network.
@@ -338,12 +347,12 @@ Active sniffing starts from the same set-up: pair the adapter as a router once w
 
 #### Set Up Ember Router
 
-The examples use Ember Router 2.4.2 or later. `--answer-coordinator-requests` answers Basic attribute reads, Basic Power Source Configure Reporting, and Identify requests while the router session is open. The install-code and link-key commands below require `zbtk` on your `PATH`. You can install it with `npm install -g zbtk` as shown in the capture setup.
+The examples use Ember Router 2.4.2 or later. `--answer-coordinator-requests` answers Basic attribute reads, Basic Power Source Configure Reporting, and Identify requests while the router session is open. The install-code and link-key commands below require `zbtk` on your `PATH`. You can install it with `sudo npm install -g zbtk` as shown in the capture setup.
 
 Pass the manufacturer code used during pairing when resuming the router. The writing adapter needs EmberZNet coordinator (NCP) firmware so Ember Router can operate it as a Zigbee router. For a shared setup, pair the adapter you will also use for sniffing. Stop any process using that adapter before pairing. If it already has saved router membership on the target network, skip to the optional check in step 5.
 
 ```bash
-npm install -g 'ember-router'
+sudo npm install -g ember-router
 ADAPTER=tcp://192.168.1.43:6638
 ```
 
