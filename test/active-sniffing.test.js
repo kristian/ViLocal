@@ -9,11 +9,14 @@ import { serialize } from 'zbtk/serialize';
 import getPacketType from 'zbtk/type';
 import { pk } from 'zbtk/crypto';
 import {
-  parseTokenBackup, serializeTokenBackup, readIdentity, zclFromPayload, buildFrame, createActiveSniffer, formatShortAddr
+  NVM3KEY_STACK_APS_FRAME_COUNTER as APS, NVM3KEY_STACK_NODE_DATA as NODE_DATA, NVM3KEY_STACK_NONCE_COUNTER as NONCE,
+  NVM3KEY_STACK_RESTORED_EUI64 as RESTORED_EUI64, parseTokens, serializeTokens, tokenData
+} from 'ember-router/tokens';
+import {
+  readIdentity, zclFromPayload, buildFrame, createActiveSniffer, formatShortAddr
 } from '../active-sniffing.js';
 
 // --- synthetic token backup (no real network values) ---
-const NODE_DATA = 0x0001ee64, RESTORED_EUI64 = 0x0001e12a, NONCE = 0x0001e563, APS = 0x0001e123;
 const SRC64 = Buffer.from('0011223344556677', 'hex');          // on-wire EUI-64
 const PAN = Buffer.from([0xcd, 0xef]);                          // on-wire PAN id
 const NODEID = Buffer.from([0xaa, 0xbb]);                       // on-wire short address
@@ -44,22 +47,16 @@ function backupHex({ nonce = 1000, aps = 5 } = {}) {
 // a ZCL "write Occupied Heating Setpoint = 20.00 C" payload, as attribute-commands.js produces
 const SETPOINT_ZCL = '10420212002' + '9d007'; // 10 42 02 1200 29 d007
 
-test('parseTokenBackup reads identity from the supplied file, nothing hardcoded', () => {
-  const backup = parseTokenBackup(backupHex());
-  const id = readIdentity(backup);
+test('readIdentity reads the identity from the supplied token backup, nothing hardcoded', () => {
+  const id = readIdentity(parseTokens(backupHex()));
   assert.equal(id.src64.toString('hex'), '0011223344556677');
   assert.equal(id.src16.toString('hex'), 'aabb');
   assert.equal(id.panId.toString('hex'), 'cdef');
   assert.equal(id.channel, 0x0f);
 });
 
-test('token backup round-trips through parse/serialize', () => {
-  const hex = backupHex({ nonce: 7266, aps: 3 });
-  assert.equal(serializeTokenBackup(parseTokenBackup(hex)), hex);
-});
-
 test('buildFrame produces a valid NWK-secured setpoint frame that decrypts', () => {
-  const id = readIdentity(parseTokenBackup(backupHex()));
+  const id = readIdentity(parseTokens(backupHex()));
   const frame = buildFrame({
     identity: id, dst16: Buffer.from([0x12, 0x34]), zcl: zclFromPayload(SETPOINT_ZCL),
     cluster: 0x0201, profile: 260, networkKey: TEST_KEY,
@@ -100,7 +97,7 @@ test('createActiveSniffer advances and persists the counter, never reusing one',
   assert.equal(parse(second.frame, 'wpan').zbee_nwk.sec.counter, 7267);
 
   // the advanced counter is persisted back into the same file
-  const persisted = readIdentity(parseTokenBackup(await readFile(file, 'utf8')));
+  const persisted = readIdentity(parseTokens(await readFile(file, 'utf8')));
   assert.equal(persisted.src16.toString('hex'), 'aabb'); // identity untouched
   const reopened = await createActiveSniffer({ tokenFile: file, networkKey: TEST_KEY });
   const third = await reopened.build({ addr, payload: SETPOINT_ZCL, cluster: 0x0201 });
@@ -127,7 +124,7 @@ test('formatShortAddr shows on-wire short addresses like Wireshark', () => {
 test('buildFrame addresses the MAC next hop separately from the NWK destination', () => {
   pk(TEST_KEY);
   const p = parse(buildFrame({
-    identity: readIdentity(parseTokenBackup(backupHex())), dst16: CHILD, nextHop: PARENT, zcl: zclFromPayload(SETPOINT_ZCL),
+    identity: readIdentity(parseTokens(backupHex())), dst16: CHILD, nextHop: PARENT, zcl: zclFromPayload(SETPOINT_ZCL),
     cluster: 0x0201, profile: 260, networkKey: TEST_KEY, nwkCounter: 1, apsCounter: 1, macSeqNo: 1, nwkSeqNo: 1
   }), 'wpan');
   assert.equal(p.dst16.toString('hex'), '7856');        // MAC: parent
@@ -356,9 +353,9 @@ test('an indirect transaction expiry resends with a new NWK frame counter, the s
   assert.notEqual(b.zbee_nwk.seqno, a.zbee_nwk.seqno);
 
   // both NWK frame counters are persisted, the APS counter only advanced once
-  const backup = parseTokenBackup(await readFile(file, 'utf8'));
-  assert.equal(backup.tokens.find(token => token.nvm3Key === NONCE).data.readUInt32LE(0), 7268);
-  assert.equal(backup.tokens.find(token => token.nvm3Key === APS).data.readUInt32LE(0), 4);
+  const backup = parseTokens(await readFile(file, 'utf8'));
+  assert.equal(tokenData(backup, NONCE).readUInt32LE(0), 7268);
+  assert.equal(tokenData(backup, APS).readUInt32LE(0), 4);
   sniffer.observe(relayOf(second)); // settle
 });
 
@@ -387,8 +384,8 @@ test('without a relay or reply a send is resent after the delivery timeout, and 
     'Active sniffing: resending 0x0201/0x0012 for the test device (attempt 3 of 3) after no relay or reply within 0.03 s',
     'Active sniffing: giving up on 0x0201/0x0012 for the test device after 3 attempts (no relay or reply within 0.03 s)'
   ]);
-  const backup = parseTokenBackup(await readFile(file, 'utf8'));
-  assert.equal(backup.tokens.find(token => token.nvm3Key === NONCE).data.readUInt32LE(0), 7269);
+  const backup = parseTokens(await readFile(file, 'utf8'));
+  assert.equal(tokenData(backup, NONCE).readUInt32LE(0), 7269);
 });
 
 test('a newer write of the same attribute supersedes a pending one, so an older value is never resent over it', async () => {
@@ -507,7 +504,7 @@ const zbtkWritesWithoutResponse = (() => {
 
 test('buildFrame requests an APS ACK by default and can leave it out', () => {
   pk(TEST_KEY);
-  const identity = readIdentity(parseTokenBackup(backupHex()));
+  const identity = readIdentity(parseTokens(backupHex()));
   const frame = apsAckRequest => parse(buildFrame({
     identity, dst16: CHILD, zcl: zclFromPayload(SETPOINT_ZCL), cluster: 0x0201, profile: 260, networkKey: TEST_KEY,
     nwkCounter: 1, apsCounter: 1, macSeqNo: 1, nwkSeqNo: 1, ...(apsAckRequest === undefined ? {} : { apsAckRequest })
@@ -586,9 +583,9 @@ test('a restart resumes exactly at the next unused counter persisted in the toke
   const { file, sniffer } = await freshSniffer({ nonce: 7266, aps: 3 });
   await sniffer.build({ addr: CHILD_ADDR, payload: SETPOINT_ZCL, cluster: 0x0201 });
   await sniffer.build({ addr: CHILD_ADDR, payload: SETPOINT_ZCL, cluster: 0x0201 });
-  const backup = parseTokenBackup(await readFile(file, 'utf8'));
-  assert.equal(backup.tokens.find(token => token.nvm3Key === NONCE).data.readUInt32LE(0), 7268);
-  assert.equal(backup.tokens.find(token => token.nvm3Key === APS).data.readUInt32LE(0), 5);
+  const backup = parseTokens(await readFile(file, 'utf8'));
+  assert.equal(tokenData(backup, NONCE).readUInt32LE(0), 7268);
+  assert.equal(tokenData(backup, APS).readUInt32LE(0), 5);
   const restarted = await createActiveSniffer({ tokenFile: file, networkKey: TEST_KEY });
   assert.equal((await restarted.build({ addr: CHILD_ADDR, payload: SETPOINT_ZCL, cluster: 0x0201 })).nwkCounter, 7268);
 });
@@ -611,16 +608,16 @@ test('with a separate token_state_file, a restart resumes from it, never below t
   await writeFile(tokenFile, backupHex({ nonce: 9000, aps: 50 }));
   const ahead = await build(await open());
   assert.deepEqual([ahead.nwkCounter, ahead.apsCounter], [9000, 50]);
-  const persisted = parseTokenBackup(await readFile(stateFile, 'utf8'));
-  assert.equal(persisted.tokens.find(token => token.nvm3Key === NONCE).data.readUInt32LE(0), 9001);
+  const persisted = parseTokens(await readFile(stateFile, 'utf8'));
+  assert.equal(tokenData(persisted, NONCE).readUInt32LE(0), 9001);
 });
 
 test('a token_state_file of another adapter is refused', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'vilocal-'));
   const tokenFile = join(dir, 'tokens.nvm3'), stateFile = join(dir, 'state.nvm3');
   await writeFile(tokenFile, backupHex());
-  const other = parseTokenBackup(backupHex({ nonce: 9000 }));
-  other.tokens.find(token => token.nvm3Key === RESTORED_EUI64).data.fill(0x99);
-  await writeFile(stateFile, serializeTokenBackup(other));
+  const other = parseTokens(backupHex({ nonce: 9000 }));
+  tokenData(other, RESTORED_EUI64).fill(0x99);
+  await writeFile(stateFile, serializeTokens(other).toString('hex'));
   await assert.rejects(createActiveSniffer({ tokenFile, stateFile, networkKey: TEST_KEY }), /belongs to another adapter/);
 });

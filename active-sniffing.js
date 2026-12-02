@@ -1,59 +1,30 @@
 import { readFile, writeFile, rename } from 'node:fs/promises';
 import { Buffer } from 'node:buffer';
-import { Parser } from 'binary-parser-codec';
 import { serialize } from 'zbtk/serialize';
 import { parse } from 'zbtk/parse';
+import {
+  NVM3KEY_STACK_APS_FRAME_COUNTER, NVM3KEY_STACK_NODE_DATA, NVM3KEY_STACK_NONCE_COUNTER, NVM3KEY_STACK_RESTORED_EUI64,
+  parseTokens, serializeTokens, tokenData
+} from 'ember-router/tokens';
 
-// Fixed NVM3 token creator codes (zigbee-herdsman `NVM3ObjectKey`). These are
-// universal protocol constants — identical in every EmberZNet adapter's token
-// backup, regardless of device or network — and are used only to LOOK UP tokens
-// inside whatever backup file is supplied. No device-specific value is hardcoded:
-// the EUI-64, short address, PAN and frame counters are all read from the file,
-// so a different adapter or user just provides their own backup, no code change.
-const NVM3KEY_STACK_APS_FRAME_COUNTER = 0x0001e123;
-const NVM3KEY_STACK_NONCE_COUNTER = 0x0001e563;
-const NVM3KEY_STACK_NODE_DATA = 0x0001ee64;
-const NVM3KEY_STACK_RESTORED_EUI64 = 0x0001e12a;
-
-// ember-zli / zigbee-herdsman token backup layout: a one-byte token count,
-// then one record per token. The whole blob is stored hex-encoded in the file.
-const tokenBackup = new Parser()
-  .uint8('count')
-  .array('tokens', {
-    length: 'count',
-    type: new Parser()
-      .uint32le('nvm3Key')
-      .uint8('size')
-      .uint8('arraySize')
-      .buffer('data', { length() { return this.size * this.arraySize; } })
-  });
-
-export function parseTokenBackup(contents) {
-  const hex = (Buffer.isBuffer(contents) ? contents.toString('utf8') : String(contents)).replace(/[^0-9a-fA-F]/g, '');
-  if (!hex.length) {
-    throw new Error('Token backup is empty.');
-  }
-  return tokenBackup.parse(Buffer.from(hex, 'hex'));
-}
-
-export function serializeTokenBackup(backup) {
-  return Buffer.from(tokenBackup.serialize(backup)).toString('hex');
-}
-
-function tokenFor(backup, nvm3Key) {
-  const token = backup.tokens.find(entry => entry.nvm3Key === nvm3Key);
-  if (!token) {
+// The adapter's token backup (ember-router's `tokens` command, parsed with its
+// ember-router/tokens helpers) carries everything needed to send as the adapter:
+// its identity and outgoing frame counters. No device-specific value is
+// hardcoded, so a different adapter or user just provides their own backup.
+function tokenFor(tokens, nvm3Key) {
+  const data = tokenData(tokens, nvm3Key);
+  if (!data) {
     throw new Error(`Token backup is missing NVM3 key 0x${nvm3Key.toString(16).padStart(8, '0')}.`);
   }
-  return token;
+  return data;
 }
 
 // Transmit identity, read straight from the token backup (never configured
 // separately, so it can never drift from the counters it belongs to).
-export function readIdentity(backup) {
-  const nodeData = tokenFor(backup, NVM3KEY_STACK_NODE_DATA).data;
+export function readIdentity(tokens) {
+  const nodeData = tokenFor(tokens, NVM3KEY_STACK_NODE_DATA);
   return {
-    src64: Buffer.from(tokenFor(backup, NVM3KEY_STACK_RESTORED_EUI64).data), // on-wire EUI-64
+    src64: Buffer.from(tokenFor(tokens, NVM3KEY_STACK_RESTORED_EUI64)), // on-wire EUI-64
     src16: Buffer.from(nodeData.subarray(6, 8)),                             // zigbeeNodeId, on-wire
     panId: Buffer.from(nodeData.subarray(0, 2)),                            // on-wire PAN id
     channel: nodeData[3]
@@ -206,31 +177,31 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
     throw new Error('active sniffing requires a 16-byte "network_key".');
   }
 
-  let backup = parseTokenBackup(await readFile(tokenFile, 'utf8'));
+  let tokens = parseTokens(await readFile(tokenFile, 'utf8'));
   if (stateFile !== tokenFile) {
     // the counters advance in a separate state file: resume from it once it
     // exists, but never below the counters of the token backup
-    const state = await readFile(stateFile, 'utf8').then(parseTokenBackup, error => {
+    const state = await readFile(stateFile, 'utf8').then(parseTokens, error => {
       if (error.code !== 'ENOENT') {
         throw error;
       }
     });
     if (state) {
-      if (!readIdentity(state).src64.equals(readIdentity(backup).src64)) {
+      if (!readIdentity(state).src64.equals(readIdentity(tokens).src64)) {
         throw new Error('active sniffing "token_state_file" belongs to another adapter than "token_file".');
       }
       for (const nvm3Key of [NVM3KEY_STACK_NONCE_COUNTER, NVM3KEY_STACK_APS_FRAME_COUNTER]) {
-        const counter = tokenFor(state, nvm3Key).data, initial = tokenFor(backup, nvm3Key).data;
+        const counter = tokenFor(state, nvm3Key), initial = tokenFor(tokens, nvm3Key);
         if (counter.readUInt32LE(0) < initial.readUInt32LE(0)) {
           initial.copy(counter, 0, 0, 4);
         }
       }
-      backup = state;
+      tokens = state;
     }
   }
-  const identity = readIdentity(backup);
-  const nonceToken = tokenFor(backup, NVM3KEY_STACK_NONCE_COUNTER).data;
-  const apsToken = tokenFor(backup, NVM3KEY_STACK_APS_FRAME_COUNTER).data;
+  const identity = readIdentity(tokens);
+  const nonceToken = tokenFor(tokens, NVM3KEY_STACK_NONCE_COUNTER);
+  const apsToken = tokenFor(tokens, NVM3KEY_STACK_APS_FRAME_COUNTER);
 
   let nwkCounter = nonceToken.readUInt32LE(0);
   let apsCounter = apsToken.readUInt32LE(0);
@@ -253,7 +224,7 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
     nonceToken.writeUInt32LE(nwkCounter >>> 0, 0);
     apsToken.writeUInt32LE(apsCounter >>> 0, 0);
     const temp = `${stateFile}.tmp`;
-    await writeFile(temp, serializeTokenBackup(backup), { mode: 0o600 });
+    await writeFile(temp, serializeTokens(tokens).toString('hex'), { mode: 0o600 });
     await rename(temp, stateFile);
   }
 

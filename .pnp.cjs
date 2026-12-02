@@ -28,9 +28,8 @@ const RAW_RUNTIME_STATE =
       [null, {\
         "packageLocation": "./",\
         "packageDependencies": [\
-          ["binary-parser-codec", "npm:1.0.1"],\
           ["buffer-to-str", "npm:1.0.0"],\
-          ["ember-router", "npm:2.4.2"],\
+          ["ember-router", "npm:2.6.2"],\
           ["mqtt", "npm:5.16.1"],\
           ["smol-toml", "npm:1.9.1"],\
           ["vilocal", "workspace:."],\
@@ -1611,11 +1610,11 @@ const RAW_RUNTIME_STATE =
       }]\
     ]],\
     ["ember-router", [\
-      ["npm:2.4.2", {\
-        "packageLocation": "./.yarn/cache/ember-router-npm-2.4.2-f60182dffe-fa62d82354.zip/node_modules/ember-router/",\
+      ["npm:2.6.2", {\
+        "packageLocation": "./.yarn/cache/ember-router-npm-2.6.2-b32dbe29e5-7924892921.zip/node_modules/ember-router/",\
         "packageDependencies": [\
           ["commander", "npm:14.0.3"],\
-          ["ember-router", "npm:2.4.2"],\
+          ["ember-router", "npm:2.6.2"],\
           ["ember-zli", "npm:6.1.0"]\
         ],\
         "linkType": "HARD"\
@@ -3645,9 +3644,8 @@ const RAW_RUNTIME_STATE =
       ["workspace:.", {\
         "packageLocation": "./",\
         "packageDependencies": [\
-          ["binary-parser-codec", "npm:1.0.1"],\
           ["buffer-to-str", "npm:1.0.0"],\
-          ["ember-router", "npm:2.4.2"],\
+          ["ember-router", "npm:2.6.2"],\
           ["mqtt", "npm:5.16.1"],\
           ["smol-toml", "npm:1.9.1"],\
           ["vilocal", "workspace:."],\
