@@ -630,7 +630,9 @@ if (passThrough) {
     })
     : undefined;
 
-  let passThroughWrite;
+  // Every format that addresses devices on the network sends a ZCL payload through `sendZcl`. Only --router
+  // returns the device's reply, which `confirmed` publishes; only active sniffing reads a delivered write back.
+  let passThroughWrite, sendZcl;
   switch (passThroughFormat) {
     case 'json':
       passThroughWrite = message => passThroughOutput.write(JSON.stringify({
@@ -640,41 +642,22 @@ if (passThrough) {
         addr: message.addr ? toHex(message.addr) : undefined
       }) + '\n');
       break;
-    case 'ember-router': {
-      passThroughWrite = async message => {
-        if (!message.addr) {
-          console.warn(`Command message for device with EUI ${message.formattedEui} cannot be passed-through to ember-router because the NWK address is missing in the address table. In case the device exists the address table will update automatically.`);
-          return; // messages without an address cannot be forwarded to ember-router
-        }
-
-        const clusterId = fromHex(message.cluster).readUInt16BE(0),
-          attrId = fromHex(message.attribute).readUInt16BE(0);
-        const resolved = resolveWriteValue(clusterId, attrId, message);
-        if (!resolved) {
-          console.warn(`Unsupported cluster ${message.cluster} and / or attribute ${message.attribute} to pass-through to ember-router`);
-          return;
-        }
-        const { value, mfgCode } = resolved;
-        const { payload, confirm } = attributeCommand('write', clusterId, attrId, await nextZclSeqNo(), value,
-          { mfgCode });
+    case 'ember-router':
+      sendZcl = async ({ addr, endpoint = 1, clusterId, payload, confirmed }) => {
         const packet = {
-          destination: message.addr.readUInt16BE(0),
-          destinationEndpoint: message.endpoint ?? 1,
+          destination: addr.readUInt16BE(0),
+          destinationEndpoint: endpoint,
           profileId: 260, // Zigbee Home Automation (HA) profile ID
           clusterId,
           payload
         };
-
         if (router) {
-          router.request(packet)
-            .then(reply => pubAttr(message.formattedEui, message.cluster, message.attribute, confirm(reply), message.endpoint))
-            .catch(error => console.warn('Could not write to thermostat: ' + error.message));
+          await confirmed?.(await router.request(packet));
         } else {
           passThroughOutput.write(encodePacket(packet));
         }
       };
       break;
-    }
     case 'active-sniffing': {
       // the transport (FIFO) opens only once ember-sniff holds its read end; it may already be open here
       if (passThroughOutput !== stdout) {
@@ -684,38 +667,43 @@ if (passThrough) {
       passThroughOutput.on('error', error => logger.warn(`Active sniffing: transport ${passThroughOutput === stdout ? 'stdout' : config.pass_through_commands} failed: ${error.message}`));
       activeSniffer.writeWithoutResponse && logger.info('Active sniffing: writing with Write Attributes No Response and no APS ACK request; a captured relay is the only delivery evidence');
       activeSniffer.readAfterWrite && logger.info('Active sniffing: reading each written attribute back once the write is delivered, as Vitoconnect does');
-      passThroughWrite = async message => {
-        if (!message.addr) {
-          logger.warn(`Command message for device with EUI ${message.formattedEui} cannot be sent via active sniffing because the NWK address is missing in the address table. In case the device exists the address table will update automatically.`);
-          return; // messages without an address cannot be addressed on the network
-        }
-
-        const clusterId = fromHex(message.cluster).readUInt16BE(0),
-          attrId = fromHex(message.attribute).readUInt16BE(0);
-        const resolved = resolveWriteValue(clusterId, attrId, message);
-        if (!resolved) {
-          logger.warn(`Unsupported cluster ${message.cluster} and / or attribute ${message.attribute} to send via active sniffing`);
-          return;
-        }
-        const { value, mfgCode } = resolved;
-        const { payload } = attributeCommand('write', clusterId, attrId, await nextZclSeqNo(), value,
-          { mfgCode, noResponse: activeSniffer.writeWithoutResponse });
-        // builds, transmits and follows the frame's delivery, resending it if a parent could not deliver it
-        await activeSniffer.send({
-          addr: message.addr,
-          payload,
-          cluster: clusterId,
-          endpoint: message.endpoint ?? 1,
-          label: `${message.cluster}/${message.attribute} for ${message.formattedEui}`,
-          // read the attribute back once the write is delivered (read_after_write)
-          readBack: async () => attributeCommand('read', clusterId, attrId, await nextZclSeqNo(), undefined, { mfgCode }).payload
-        });
-      };
+      // builds, transmits and follows the frame's delivery, resending it if a parent could not deliver it
+      sendZcl = ({ addr, endpoint, clusterId, payload, label, readBack }) =>
+        activeSniffer.send({ addr, payload, cluster: clusterId, endpoint, label, readBack });
       break;
     }
     default:
       throw new Error(`Unsupported pass_through_format: ${config.pass_through_format}`);
   }
+
+  // write the attribute of a /set command
+  passThroughWrite ??= async message => {
+    if (!message.addr) {
+      logger.warn(`Command message for device with EUI ${message.formattedEui} cannot be sent because the NWK address is missing in the address table. In case the device exists the address table will update automatically.`);
+      return; // messages without an address cannot be addressed on the network
+    }
+
+    const clusterId = fromHex(message.cluster).readUInt16BE(0),
+      attrId = fromHex(message.attribute).readUInt16BE(0);
+    const resolved = resolveWriteValue(clusterId, attrId, message);
+    if (!resolved) {
+      logger.warn(`Unsupported cluster ${message.cluster} and / or attribute ${message.attribute} to send`);
+      return;
+    }
+    const { value, mfgCode } = resolved;
+    const { payload, confirm } = attributeCommand('write', clusterId, attrId, await nextZclSeqNo(), value,
+      { mfgCode, noResponse: activeSniffer?.writeWithoutResponse });
+    await sendZcl({
+      addr: message.addr,
+      endpoint: message.endpoint ?? 1,
+      clusterId,
+      payload,
+      label: `${message.cluster}/${message.attribute} for ${message.formattedEui}`,
+      confirmed: reply => pubAttr(message.formattedEui, message.cluster, message.attribute, confirm(reply), message.endpoint),
+      // read the attribute back once the write is delivered (active sniffing's read_after_write)
+      readBack: async () => attributeCommand('read', clusterId, attrId, await nextZclSeqNo(), undefined, { mfgCode }).payload
+    });
+  };
 
   // The thermostats never report External Window Open, and Vitoconnect never reads it, so poll it for the
   // Home Assistant switch, e.g. after a restart: each thermostat with a known NWK address about every
@@ -724,16 +712,17 @@ if (passThrough) {
   if (router || activeSniffer) {
     const pollSeconds = 180;
     const pollExternalWindowOpen = async eui => {
-      const formattedEui = formatEui(eui), addr = findDeviceAddr(eui);
+      const formattedEui = formatEui(eui);
       try {
         const { payload, confirm } = attributeCommand('read', 0x0201, 0x4003, await nextZclSeqNo(), undefined,
           { mfgCode: defaultMfgCode });
-        if (router) {
-          const reply = await router.request({ destination: addr.readUInt16BE(0), destinationEndpoint: 1, profileId: 260, clusterId: 0x0201, payload });
-          await pubAttr(formattedEui, '0x0201', '0x4003', confirm(reply));
-        } else {
-          await activeSniffer.send({ addr, payload, cluster: 0x0201, label: `poll of 0x0201/0x4003 for ${formattedEui}` });
-        }
+        await sendZcl({
+          addr: findDeviceAddr(eui),
+          clusterId: 0x0201,
+          payload,
+          label: `poll of 0x0201/0x4003 for ${formattedEui}`,
+          confirmed: reply => pubAttr(formattedEui, '0x0201', '0x4003', confirm(reply))
+        });
       } catch (error) {
         logger.warn(`Could not poll External Window Open of ${formattedEui}: ${error.message}`);
       }
