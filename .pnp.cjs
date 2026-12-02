@@ -28,12 +28,13 @@ const RAW_RUNTIME_STATE =
       [null, {\
         "packageLocation": "./",\
         "packageDependencies": [\
+          ["binary-parser-codec", "npm:1.0.1"],\
           ["buffer-to-str", "npm:1.0.0"],\
           ["ember-router", "npm:2.4.2"],\
           ["mqtt", "npm:5.16.1"],\
           ["smol-toml", "npm:1.9.1"],\
           ["vilocal", "workspace:."],\
-          ["zbtk", "npm:3.1.1"]\
+          ["zbtk", "npm:3.2.1"]\
         ],\
         "linkType": "SOFT"\
       }]\
@@ -1148,11 +1149,11 @@ const RAW_RUNTIME_STATE =
         "linkType": "HARD"\
       }]\
     ]],\
-    ["binary-parser", [\
-      ["npm:3.0.0", {\
-        "packageLocation": "./.yarn/cache/binary-parser-npm-3.0.0-772a0f7149-c0c264f993.zip/node_modules/binary-parser/",\
+    ["binary-parser-codec", [\
+      ["npm:1.0.1", {\
+        "packageLocation": "./.yarn/cache/binary-parser-codec-npm-1.0.1-551539bdaa-ae82e73f64.zip/node_modules/binary-parser-codec/",\
         "packageDependencies": [\
-          ["binary-parser", "npm:3.0.0"]\
+          ["binary-parser-codec", "npm:1.0.1"]\
         ],\
         "linkType": "HARD"\
       }]\
@@ -3644,12 +3645,13 @@ const RAW_RUNTIME_STATE =
       ["workspace:.", {\
         "packageLocation": "./",\
         "packageDependencies": [\
+          ["binary-parser-codec", "npm:1.0.1"],\
           ["buffer-to-str", "npm:1.0.0"],\
           ["ember-router", "npm:2.4.2"],\
           ["mqtt", "npm:5.16.1"],\
           ["smol-toml", "npm:1.9.1"],\
           ["vilocal", "workspace:."],\
-          ["zbtk", "npm:3.1.1"]\
+          ["zbtk", "npm:3.2.1"]\
         ],\
         "linkType": "SOFT"\
       }]\
@@ -3984,10 +3986,10 @@ const RAW_RUNTIME_STATE =
       }]\
     ]],\
     ["zbtk", [\
-      ["npm:3.1.1", {\
-        "packageLocation": "./.yarn/cache/zbtk-npm-3.1.1-dc6ca7f637-7e4fd448fd.zip/node_modules/zbtk/",\
+      ["npm:3.2.1", {\
+        "packageLocation": "./.yarn/cache/zbtk-npm-3.2.1-9786961360-5d9cd715bc.zip/node_modules/zbtk/",\
         "packageDependencies": [\
-          ["binary-parser", "npm:3.0.0"],\
+          ["binary-parser-codec", "npm:1.0.1"],\
           ["cap-decoders", "npm:0.2.0"],\
           ["es-main", "npm:1.4.0"],\
           ["mqtt", "npm:5.16.1"],\
@@ -3995,7 +3997,7 @@ const RAW_RUNTIME_STATE =
           ["traverse", "npm:0.6.14"],\
           ["whence", "npm:2.1.0"],\
           ["yargs", "npm:18.2.0"],\
-          ["zbtk", "npm:3.1.1"]\
+          ["zbtk", "npm:3.2.1"]\
         ],\
         "linkType": "HARD"\
       }]\

@@ -28,6 +28,7 @@ import { encodePacket } from 'ember-router';
 import { eui as formatEui } from 'zbtk/format';
 import { createRouterClient } from 'ember-router/client';
 import { subscribeAttributeCommands, attributeCommand } from './attribute-commands.js';
+import { createActiveSniffer, formatShortAddr } from './active-sniffing.js';
 import { formatDeviceKey, parseDeviceKey } from './device-key.js';
 import { resolveLanguage, translations } from './localization.js';
 import { monitorValvePositions, valvePositionTemplates, valvePositionTopics } from './valve-positions.js';
@@ -41,6 +42,17 @@ const TYPE_THERMOSTAT = 'thermostat', TYPE_FLOOR_CONTROLLER = 'floor_controller'
 
 const configFile = (await exists('local_config.toml')) ? 'local_config.toml' : 'config.toml';
 const config = parseToml(await fs.readFile(configFile, 'utf8'));
+
+// ViLocal's own messages follow log_level, like the capture's: "error", "warn" (the default), "info" or "verbose"
+// All outputs go to stderr, in order to not interfere with pass-through commands on stdout
+const logLevels = { silent: 0, error: 1, warn: 2, info: 3, verbose: 4 };
+const logLevel = logLevels[config.log_level] ?? logLevels.warn;
+const ignore = () => {};
+const logger = {
+  warn: logLevel >= logLevels.warn ? console.warn : ignore,
+  info: logLevel >= logLevels.info ? console.error : ignore,
+  verbose: logLevel >= logLevels.verbose ? console.error : ignore
+};
 const language = resolveLanguage(env.LANGUAGE), translation = translations[language] ?? null;
 
 const passThrough = config.pass_through_commands ?? true;
@@ -541,31 +553,65 @@ function findDeviceAddr(eui) {
   return addr ? fromHex(addr, /* reverse=*/true) : undefined;
 }
 
-// preserve the ZCL transaction sequence across restarts for all router commands.
-const nextEmberRouterSeqNo = (() => {
-  const emberRouterSeqFile = config.ember_router_sequence_file ?? '.ember-router-seq';
-  let emberRouterReadSeq, emberRouterWriteSeq = Promise.resolve(), emberRouterSeqNo;
+// preserve the ZCL transaction sequence across restarts for all pass-through commands.
+const nextZclSeqNo = (() => {
+  const zclSeqFile = config.ember_zcl_seq_file ?? config.ember_router_sequence_file ?? '.ember-zcl-seq';
+  config.ember_zcl_seq_file === undefined && config.ember_router_sequence_file !== undefined &&
+    console.warn('The ember_router_sequence_file setting is deprecated; rename it to ember_zcl_seq_file.');
+  let readZclSeq, writeZclSeq = Promise.resolve(), zclSeqNo;
 
   return async () => {
-    await (emberRouterReadSeq ??= fs.readFile(emberRouterSeqFile, 'utf8').catch(error => {
-      error.code !== 'ENOENT' && console.error(`Could not read ${emberRouterSeqFile}: ${error.message}`);
+    await (readZclSeq ??= fs.readFile(zclSeqFile, 'utf8').catch(error => {
+      error.code !== 'ENOENT' && console.error(`Could not read ${zclSeqFile}: ${error.message}`);
       return '0';
     }).then(value => {
-      emberRouterSeqNo = Number(value.trim().match(/^[+-]?\d+(?:\.\d+)?$/)?.[0] ?? '0') & 0xff;
+      zclSeqNo = Number(value.trim().match(/^[+-]?\d+(?:\.\d+)?$/)?.[0] ?? '0') & 0xff;
     }));
 
-    emberRouterSeqNo = (emberRouterSeqNo + 1) & 0xff;
-    emberRouterWriteSeq = emberRouterWriteSeq
-      .then(() => fs.writeFile(emberRouterSeqFile, `${emberRouterSeqNo}\n`, { mode: 0o600 }))
-      .catch(error => console.warn(`Could not write to ${emberRouterSeqFile}: ${error.message}`));
-    return emberRouterSeqNo;
+    zclSeqNo = (zclSeqNo + 1) & 0xff;
+    writeZclSeq = writeZclSeq
+      .then(() => fs.writeFile(zclSeqFile, `${zclSeqNo}\n`, { mode: 0o600 }))
+      .catch(error => console.warn(`Could not write to ${zclSeqFile}: ${error.message}`));
+    return zclSeqNo;
   };
 })();
 
+// map a supported /set command to its ZCL write value and optional manufacturer code
+function resolveWriteValue(clusterId, attrId, message) {
+  if (clusterId === 0x0201 && attrId === 0x0012) { // Thermostat / Occupied Heating Setpoint
+    return { value: Math.round(parseFloat(message.payload) * 100) };
+  } else if (clusterId === 0x0201 && attrId === 0x4003) { // Thermostat / External Window Open
+    const value = { type: 0x10, value: JSON.parse(message.payload) };
+    if (typeof value.value !== 'boolean') {
+      throw new Error('External Window Open requires a boolean value.');
+    }
+    return { value, mfgCode: defaultMfgCode };
+  } else if (clusterId === 0x0204 && attrId === 0x0001) { // Thermostat User Interface Configuration / Keypad Lockout
+    const value = JSON.parse(message.payload);
+    if (value !== 0 && value !== 1) {
+      throw new Error('Child Lock requires 0 (off) or 1 (on).');
+    }
+    return { value };
+  } else if (clusterId === 0x0008 && attrId === 0x4010 && message.endpoint !== undefined) { // Viessmann Level Control / Requested Output
+    return { value: { type: 0x20, value: JSON.parse(message.payload) }, mfgCode: defaultMfgCode };
+  }
+  return undefined;
+}
+
 // handle pass-through commands if enabled
+let activeSniffer;
 if (passThrough) {
   const passThroughOutput = !router && typeof config.pass_through_commands === 'string' ?
     createWriteStream(config.pass_through_commands) : stdout;
+
+  // active sniffing builds and NWK-secures frames locally and streams them (as hex) to ember-sniff
+  activeSniffer = passThroughFormat === 'active-sniffing'
+    ? await createActiveSniffer({
+      tokenFile: config.active_sniffing?.token_file,
+      stateFile: config.active_sniffing?.token_state_file,
+      networkKey: config.network_key
+    })
+    : undefined;
 
   let passThroughWrite;
   switch (passThroughFormat) {
@@ -586,28 +632,13 @@ if (passThrough) {
 
         const clusterId = fromHex(message.cluster).readUInt16BE(0),
           attrId = fromHex(message.attribute).readUInt16BE(0);
-        let value, mfgCode;
-        if (clusterId === 0x0201 && attrId === 0x0012) { // Thermostat / Occupied Heating Setpoint
-          value = Math.round(parseFloat(message.payload) * 100);
-        } else if (clusterId === 0x0201 && attrId === 0x4003) { // Thermostat / External Window Open
-          value = { type: 0x10, value: JSON.parse(message.payload) };
-          if (typeof value.value !== 'boolean') {
-            throw new Error('External Window Open requires a boolean value.');
-          }
-          mfgCode = defaultMfgCode;
-        } else if (clusterId === 0x0204 && attrId === 0x0001) { // Thermostat User Interface Configuration / Keypad Lockout
-          value = JSON.parse(message.payload);
-          if (value !== 0 && value !== 1) {
-            throw new Error('Child Lock requires 0 (off) or 1 (on).');
-          }
-        } else if (clusterId === 0x0008 && attrId === 0x4010 && message.endpoint !== undefined) { // Viessmann Level Control / Requested Output
-          value = { type: 0x20, value: JSON.parse(message.payload) };
-          mfgCode = defaultMfgCode;
-        } else {
+        const resolved = resolveWriteValue(clusterId, attrId, message);
+        if (!resolved) {
           console.warn(`Unsupported cluster ${message.cluster} and / or attribute ${message.attribute} to pass-through to ember-router`);
           return;
         }
-        const { payload, confirm } = attributeCommand('write', clusterId, attrId, await nextEmberRouterSeqNo(), value,
+        const { value, mfgCode } = resolved;
+        const { payload, confirm } = attributeCommand('write', clusterId, attrId, await nextZclSeqNo(), value,
           { mfgCode });
         const packet = {
           destination: message.addr.readUInt16BE(0),
@@ -624,6 +655,49 @@ if (passThrough) {
         } else {
           passThroughOutput.write(encodePacket(packet));
         }
+      };
+      break;
+    }
+    case 'active-sniffing': {
+      // the transport (FIFO) opens only once ember-sniff holds its read end; it may already be open here
+      if (passThroughOutput !== stdout) {
+        const logOpen = () => logger.info(`Active sniffing: opened the transport ${config.pass_through_commands}`);
+        passThroughOutput.pending ? passThroughOutput.once('open', logOpen) : logOpen();
+      }
+      passThroughOutput.on('error', error => logger.warn(`Active sniffing: transport ${passThroughOutput === stdout ? 'stdout' : config.pass_through_commands} failed: ${error.message}`));
+      passThroughWrite = async message => {
+        if (!message.addr) {
+          logger.warn(`Command message for device with EUI ${message.formattedEui} cannot be sent via active sniffing because the NWK address is missing in the address table. In case the device exists the address table will update automatically.`);
+          return; // messages without an address cannot be addressed on the network
+        }
+
+        const clusterId = fromHex(message.cluster).readUInt16BE(0),
+          attrId = fromHex(message.attribute).readUInt16BE(0);
+        const resolved = resolveWriteValue(clusterId, attrId, message);
+        if (!resolved) {
+          logger.warn(`Unsupported cluster ${message.cluster} and / or attribute ${message.attribute} to send via active sniffing`);
+          return;
+        }
+        const { value, mfgCode } = resolved;
+        const { payload } = attributeCommand('write', clusterId, attrId, await nextZclSeqNo(), value, { mfgCode });
+        const { frame, nwkCounter, macSeqNo, nwkSeqNo, dst16, nextHop, viaParent, lastPollMs } = await activeSniffer.build({
+          addr: message.addr,
+          payload,
+          cluster: clusterId,
+          endpoint: message.endpoint ?? 1
+        });
+        const route = viaParent
+          ? `MAC next hop ${formatShortAddr(nextHop)} (polling parent of ${formatShortAddr(dst16)}, last poll ${(lastPollMs / 1000).toFixed(1)} s ago)`
+          : `MAC next hop ${formatShortAddr(nextHop)} (direct, no parent poll captured yet)`;
+        // stdout / the command pipe stays a pure data channel: one hex frame per line
+        passThroughOutput.write(frame.toString('hex') + '\n', error => {
+          // diagnostics to stderr, once the frame is handed to the transport (not yet sent, nor confirmed by the device)
+          if (error) {
+            logger.warn(`Active sniffing: could not write ${message.cluster}/${message.attribute} for ${message.formattedEui} to the transport: ${error.message}`);
+          } else {
+            logger.info(`Active sniffing: wrote ${message.cluster}/${message.attribute} for ${message.formattedEui} to the transport (NWK frame counter ${nwkCounter}, ${frame.length} bytes, MAC seq ${macSeqNo}, NWK seq ${nwkSeqNo}, ${route})`);
+          }
+        });
       };
       break;
     }
@@ -680,7 +754,7 @@ if (routerRequests && router) {
   await subscribeAttributeCommands({
     mqttClient, mqttTopic, router,
     resolveDest: eui => findDeviceAddr(fromHex(eui, /* reverse=*/true))?.readUInt16BE(0),
-    nextSeqNo: nextEmberRouterSeqNo,
+    nextSeqNo: nextZclSeqNo,
     pubAttr
   });
 }
@@ -690,6 +764,12 @@ config.network_key && pk(config.network_key);
 
 // process capture packets
 const capEmitter = await processCap(config.named_pipe ?? stdin, {
+  // active sniffing learns sleepy devices' parents and traces its own frames from the capture; all packets pass
+  filter: activeSniffer && (context => {
+    const observation = activeSniffer.observe(context);
+    observation && logger.verbose(observation);
+    return true;
+  }),
   unwrapLayers: config.unwrap_layers ?? [],
   bufferFormat: formatAttrBuffer,
   emit: ['attribute'],

@@ -1,0 +1,336 @@
+import { readFile, writeFile, rename } from 'node:fs/promises';
+import { Buffer } from 'node:buffer';
+import { Parser } from 'binary-parser-codec';
+import { serialize } from 'zbtk/serialize';
+import { parse } from 'zbtk/parse';
+
+// Fixed NVM3 token creator codes (zigbee-herdsman `NVM3ObjectKey`). These are
+// universal protocol constants — identical in every EmberZNet adapter's token
+// backup, regardless of device or network — and are used only to LOOK UP tokens
+// inside whatever backup file is supplied. No device-specific value is hardcoded:
+// the EUI-64, short address, PAN and frame counters are all read from the file,
+// so a different adapter or user just provides their own backup, no code change.
+const NVM3KEY_STACK_APS_FRAME_COUNTER = 0x0001e123;
+const NVM3KEY_STACK_NONCE_COUNTER = 0x0001e563;
+const NVM3KEY_STACK_NODE_DATA = 0x0001ee64;
+const NVM3KEY_STACK_RESTORED_EUI64 = 0x0001e12a;
+
+// ember-zli / zigbee-herdsman token backup layout: a one-byte token count,
+// then one record per token. The whole blob is stored hex-encoded in the file.
+const tokenBackup = new Parser()
+  .uint8('count')
+  .array('tokens', {
+    length: 'count',
+    type: new Parser()
+      .uint32le('nvm3Key')
+      .uint8('size')
+      .uint8('arraySize')
+      .buffer('data', { length() { return this.size * this.arraySize; } })
+  });
+
+export function parseTokenBackup(contents) {
+  const hex = (Buffer.isBuffer(contents) ? contents.toString('utf8') : String(contents)).replace(/[^0-9a-fA-F]/g, '');
+  if (!hex.length) {
+    throw new Error('Token backup is empty.');
+  }
+  return tokenBackup.parse(Buffer.from(hex, 'hex'));
+}
+
+export function serializeTokenBackup(backup) {
+  return Buffer.from(tokenBackup.serialize(backup)).toString('hex');
+}
+
+function tokenFor(backup, nvm3Key) {
+  const token = backup.tokens.find(entry => entry.nvm3Key === nvm3Key);
+  if (!token) {
+    throw new Error(`Token backup is missing NVM3 key 0x${nvm3Key.toString(16).padStart(8, '0')}.`);
+  }
+  return token;
+}
+
+// Transmit identity, read straight from the token backup (never configured
+// separately, so it can never drift from the counters it belongs to).
+export function readIdentity(backup) {
+  const nodeData = tokenFor(backup, NVM3KEY_STACK_NODE_DATA).data;
+  return {
+    src64: Buffer.from(tokenFor(backup, NVM3KEY_STACK_RESTORED_EUI64).data), // on-wire EUI-64
+    src16: Buffer.from(nodeData.subarray(6, 8)),                             // zigbeeNodeId, on-wire
+    panId: Buffer.from(nodeData.subarray(0, 2)),                            // on-wire PAN id
+    channel: nodeData[3]
+  };
+}
+
+// Fixed header-control fields for a NWK-secured unicast ZCL write sent by this
+// router. Reproduced from the coordinator's real setpoint writes and validated
+// by round-tripping them through zbtk's serializer. The sniffing adapter is not
+// an associated stack node, so ViLocal fills in every header itself.
+const MAC_FCF = Buffer.from([0x61, 0x88]); // Data, PAN-id compression, ACK req, short dst+src
+const MAC_FC = { reserved: false, pan_id_compression: true, ack_request: true, pending: false, security: false, type: 1, src_addr_mode: 2, version: 0, dst_addr_mode: 2, ie_present: false, seqno_suppression: false };
+const NWK_FCF = Buffer.from([0x08, 0x02]); // Data, protocol version 2, secured, no source route
+const NWK_FC = { discovery: 0, proto_version: 2, type: 0, end_device_initiator: false, ext_src: false, ext_dst: false, src_route: false, security: true, multicast: false };
+const NWK_RADIUS = 30;
+const APS_FCF = Buffer.from([0x40]); // Data, unicast, ACK req, no APS security
+const APS_FC = { ext_header: false, ack_req: true, security: false, ack_format: false, delivery: 0, type: 0 };
+const SEC_SCF = Buffer.from([0x28]); // key id 1 (network key), extended nonce
+const SEC_CONTROL = { verified_fc: 0, ext_nonce: true, key_id: 1, sec_level: 0 };
+
+function uint16le(value) {
+  const buffer = Buffer.allocUnsafe(2);
+  buffer.writeUInt16LE(value & 0xffff);
+  return buffer;
+}
+
+// Build a complete, NWK-secured IEEE 802.15.4 frame carrying a ZCL payload.
+// `zcl` is a parsed zbee_zcl object (from zbtk) — e.g. the output of parsing the
+// payload that attribute-commands.js already produces for the router path.
+// `dst16` is the NWK destination and `nextHop` the MAC destination (both
+// on-wire), e.g. the parent router of a sleepy end device.
+export function buildFrame({ identity, dst16, nextHop = dst16, zcl, cluster, profile, networkKey,
+  nwkCounter, apsCounter, keySeqno = 0, macSeqNo, nwkSeqNo, destinationEndpoint = 1, sourceEndpoint = 1 }) {
+  const frame = {
+    fcf: MAC_FCF, fc: { ...MAC_FC },
+    seq_no: macSeqNo & 0xff,
+    dst_pan: identity.panId,
+    dst16: Buffer.from(nextHop),
+    src16: identity.src16,
+    zbee_nwk: {
+      fcf: NWK_FCF, fc: { ...NWK_FC },
+      dst: Buffer.from(dst16),
+      src: identity.src16,
+      radius: NWK_RADIUS,
+      seqno: nwkSeqNo & 0xff,
+      sec: {
+        scf: SEC_SCF, sc: { ...SEC_CONTROL },
+        counter: nwkCounter >>> 0,
+        src64: identity.src64,
+        key_seqno: keySeqno & 0xff
+      },
+      zbee_aps: {
+        fcf: APS_FCF, fc: { ...APS_FC },
+        dst: destinationEndpoint,
+        cluster: uint16le(cluster),
+        profile: uint16le(profile),
+        src: sourceEndpoint,
+        counter: apsCounter & 0xff,
+        zbee_zcl: zcl
+      }
+    }
+  };
+  return serialize(frame, 'wpan', { networkKey });
+}
+
+// Turn the ZCL payload hex that attribute-commands.js produces into the parsed
+// zbee_zcl object buildFrame embeds.
+export function zclFromPayload(payloadHex) {
+  return parse(Buffer.from(payloadHex, 'hex'), 'zbee_zcl');
+}
+
+const PROFILE_HA = 260; // 0x0104 Zigbee Home Automation
+const ACK_WINDOW_MS = 2_000; // a next hop acknowledges within milliseconds; allow for capture latency
+const TRACE_MS = 60_000;     // how long the capture is watched for a submitted frame being relayed / answered
+
+// Format an on-wire (little-endian) short address the way Wireshark shows it.
+export function formatShortAddr(onWire) {
+  return `0x${Buffer.from(onWire).reverse().toString('hex')}`;
+}
+
+// Zigbee PRO Network Status command codes, and the ZCL status codes a Write
+// Attributes Response can carry, to name them in diagnostics.
+const NWK_STATUS = ['no route available', 'tree link failure', 'non-tree link failure', 'low battery level',
+  'no routing capacity', 'no indirect capacity', 'indirect transaction expiry', 'target device unavailable',
+  'target address unallocated', 'parent link failure', 'validate route', 'source route failure',
+  'many-to-one route failure', 'address conflict', 'verify addresses', 'PAN identifier update',
+  'network address update', 'bad frame counter', 'bad key sequence number', 'unknown command'];
+const ZCL_STATUS = { 0x00: 'SUCCESS', 0x01: 'FAILURE', 0x7e: 'NOT_AUTHORIZED', 0x80: 'MALFORMED_COMMAND', 0x81: 'UNSUP_COMMAND',
+  0x86: 'UNSUPPORTED_ATTRIBUTE', 0x87: 'INVALID_VALUE', 0x88: 'READ_ONLY', 0x89: 'INSUFFICIENT_SPACE', 0x8d: 'INVALID_DATA_TYPE' };
+const formatStatus = (code, names) => `0x${code.toString(16).padStart(2, '0')} (${names[code] ?? 'unknown'})`;
+
+/**
+ * Create a writer that turns ZCL payloads into on-air frame bytes for the
+ * sniffing adapter, keeping all key, counter and addressing state in ViLocal.
+ *
+ * The outgoing NWK frame counter (and APS counter) are seeded from the token
+ * backup and advanced + persisted back into the same backup file before every
+ * send, so a restart (or re-importing the backup into the router with ember-zli)
+ * never reuses a counter.
+ */
+export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, networkKey }) {
+  if (!tokenFile) {
+    throw new Error('active sniffing requires a "token_file" (the adapter\'s NVM3 token backup).');
+  }
+  const key = Buffer.isBuffer(networkKey)
+    ? networkKey
+    : Buffer.from(String(networkKey ?? '').replace(/[^0-9a-fA-F]/g, ''), 'hex');
+  if (key.length !== 16) {
+    throw new Error('active sniffing requires a 16-byte "network_key".');
+  }
+
+  let backup = parseTokenBackup(await readFile(tokenFile, 'utf8'));
+  if (stateFile !== tokenFile) {
+    // the counters advance in a separate state file: resume from it once it
+    // exists, but never below the counters of the token backup
+    const state = await readFile(stateFile, 'utf8').then(parseTokenBackup, error => {
+      if (error.code !== 'ENOENT') {
+        throw error;
+      }
+    });
+    if (state) {
+      if (!readIdentity(state).src64.equals(readIdentity(backup).src64)) {
+        throw new Error('active sniffing "token_state_file" belongs to another adapter than "token_file".');
+      }
+      for (const nvm3Key of [NVM3KEY_STACK_NONCE_COUNTER, NVM3KEY_STACK_APS_FRAME_COUNTER]) {
+        const counter = tokenFor(state, nvm3Key).data, initial = tokenFor(backup, nvm3Key).data;
+        if (counter.readUInt32LE(0) < initial.readUInt32LE(0)) {
+          initial.copy(counter, 0, 0, 4);
+        }
+      }
+      backup = state;
+    }
+  }
+  const identity = readIdentity(backup);
+  const nonceToken = tokenFor(backup, NVM3KEY_STACK_NONCE_COUNTER).data;
+  const apsToken = tokenFor(backup, NVM3KEY_STACK_APS_FRAME_COUNTER).data;
+
+  let nwkCounter = nonceToken.readUInt32LE(0);
+  let apsCounter = apsToken.readUInt32LE(0);
+  // MAC and NWK sequence numbers are rolling bytes used only for duplicate
+  // rejection, so a random start that increments per frame is sufficient.
+  let macSeqNo = (Math.random() * 0x100) & 0xff;
+  let nwkSeqNo = (Math.random() * 0x100) & 0xff;
+  let writes = Promise.resolve();
+  // A sleepy end device only listens right after polling its parent, so a frame
+  // for it has to be handed to that parent at the MAC layer (as the coordinator
+  // does). Parents are learned from the MAC Data Requests (polls) in the capture:
+  // on-wire child short address (hex) -> { parent: on-wire short address, at: time of the poll }.
+  const parents = new Map();
+  let submitted = []; // recently built frames, traced through the capture
+  const reported = new Map(); // frames addressed to us already reported (retransmissions keep NWK source + sequence number)
+
+  async function persist() {
+    nonceToken.writeUInt32LE(nwkCounter >>> 0, 0);
+    apsToken.writeUInt32LE(apsCounter >>> 0, 0);
+    const temp = `${stateFile}.tmp`;
+    await writeFile(temp, serializeTokenBackup(backup), { mode: 0o600 });
+    await rename(temp, stateFile);
+  }
+
+  return {
+    identity,
+    // Build one frame for a ZCL payload. `addr` is the destination short address
+    // buffer as held by ViLocal's address table (findDeviceAddr), i.e. the
+    // reverse of the on-wire order.
+    async build({ addr, payload, cluster, profile = PROFILE_HA, endpoint = 1 }, now = Date.now()) {
+      const dst16 = Buffer.from(addr).reverse();
+      const poll = parents.get(dst16.toString('hex'));
+      const nextHop = poll?.parent ?? dst16; // routers and rx-on devices are addressed directly
+      const zcl = zclFromPayload(payload);
+      // Reserve the counters and persist the advanced state before the frame is
+      // ever emitted, so an interrupted send can only skip a counter, never reuse one.
+      const useNwk = nwkCounter;
+      const useAps = apsCounter & 0xff;
+      nwkCounter = (nwkCounter + 1) >>> 0;
+      apsCounter = (apsCounter + 1) >>> 0;
+      const useMacSeqNo = macSeqNo = (macSeqNo + 1) & 0xff;
+      const useNwkSeqNo = nwkSeqNo = (nwkSeqNo + 1) & 0xff;
+      const reserved = writes.then(persist);
+      writes = reserved.catch(() => {});
+      await reserved;
+      const frame = buildFrame({
+        identity, dst16, nextHop, zcl, cluster, profile, networkKey: key,
+        nwkCounter: useNwk, apsCounter: useAps, macSeqNo: useMacSeqNo, nwkSeqNo: useNwkSeqNo, destinationEndpoint: endpoint
+      });
+      submitted = submitted.filter(sent => now - sent.at < TRACE_MS);
+      submitted.push({
+        nwkCounter: useNwk, apsCounter: useAps, zclSeqNo: zcl.cmd?.tsn, macSeqNo: useMacSeqNo, nwkSeqNo: useNwkSeqNo, nextHop, dst16, at: now
+      });
+      return {
+        frame, nwkCounter: useNwk, apsCounter: useAps, macSeqNo: useMacSeqNo, nwkSeqNo: useNwkSeqNo,
+        dst16, nextHop, viaParent: poll !== undefined, lastPollMs: poll && now - poll.at
+      };
+    },
+
+    // Inspect one captured packet (a zbtk cap filter context). Learns the parents
+    // of sleepy end devices from their polls, and returns a diagnostic line when
+    // the capture shows what happened to a recently built frame (else undefined):
+    // - a MAC ACK carrying its MAC sequence number (the next hop's radio received
+    //   it; matched by sequence number and time only, so indicative),
+    // - the destination's first poll after the frame was built (a parent only
+    //   hands the frame over when its sleepy child polls),
+    // - the frame relayed by another node, identified by our NWK source and NWK
+    //   sequence number (the next hop accepted its network security),
+    // - any frame addressed to this adapter, decoding a Network Status code, a
+    //   Write Attributes Response status and an APS ACK's counter. Retransmissions
+    //   of the same frame (same NWK source and sequence number) are reported once.
+    observe({ packet, type }, now = Date.now()) {
+      const wpan = packet?.wpan ?? packet;
+      if (!wpan) {
+        return undefined;
+      }
+      submitted = submitted.filter(sent => now - sent.at < TRACE_MS);
+      const label = sent => `Active sniffing: frame with NWK frame counter ${sent.nwkCounter}`;
+      if (type === 'WPAN_CMD_DATA_REQ') {
+        if (!Buffer.isBuffer(wpan.src16) || !Buffer.isBuffer(wpan.dst16)) {
+          return undefined;
+        }
+        parents.set(wpan.src16.toString('hex'), { parent: Buffer.from(wpan.dst16), at: now });
+        // only a poll after the next hop acknowledged the frame can collect it, and
+        // a parent hands queued frames to its child oldest first
+        const sent = submitted.find(sent => sent.acked && !sent.polled && !sent.relayed && wpan.src16.equals(sent.dst16));
+        if (sent) {
+          sent.polled = true;
+          return `${label(sent)}: ${formatShortAddr(sent.dst16)} polled ${formatShortAddr(wpan.dst16)} ${((now - sent.at) / 1000).toFixed(1)} s after it was built`;
+        }
+        return undefined;
+      }
+      if (!submitted.length) {
+        return undefined;
+      }
+
+      if (type === 'WPAN_ACK') {
+        const sent = submitted.find(sent => !sent.acked && sent.macSeqNo === wpan.seq_no && now - sent.at < ACK_WINDOW_MS);
+        if (sent) {
+          sent.acked = true;
+          return `${label(sent)}: captured a MAC ACK with its MAC sequence number ${sent.macSeqNo} (next hop ${formatShortAddr(sent.nextHop)} likely received it)`;
+        }
+        return undefined;
+      }
+
+      const nwk = wpan.zbee_nwk;
+      if (!Buffer.isBuffer(nwk?.src) || !Buffer.isBuffer(nwk?.dst)) {
+        return undefined;
+      }
+      if (nwk.src.equals(identity.src16) && Buffer.isBuffer(wpan.src16) && !wpan.src16.equals(identity.src16)) {
+        const sent = submitted.find(sent => !sent.relayed && sent.nwkSeqNo === nwk.seqno && nwk.dst.equals(sent.dst16));
+        if (sent) {
+          sent.relayed = true;
+          return `${label(sent)}: relayed by ${formatShortAddr(wpan.src16)} to ${formatShortAddr(wpan.dst16 ?? [])} (the next hop accepted its network security)`;
+        }
+      } else if (nwk.dst.equals(identity.src16)) {
+        for (const [key, at] of reported) {
+          now - at >= TRACE_MS && reported.delete(key);
+        }
+        const key = `${type}/${nwk.src.toString('hex')}/${nwk.seqno}`;
+        if (reported.has(key)) {
+          return undefined; // a retransmission or relay of a frame already reported
+        }
+        reported.set(key, now);
+
+        const aps = nwk.zbee_aps, zcl = aps?.zbee_zcl, cmd = nwk.cmd;
+        let sent, detail = '';
+        if (cmd?.id?.[0] === 0x03 && Buffer.isBuffer(cmd.status)) { // Network Status
+          const dest = cmd.route?.dest;
+          sent = Buffer.isBuffer(dest) ? submitted.findLast(sent => dest.equals(sent.dst16)) : undefined;
+          detail = `: network status ${formatStatus(cmd.status[0], NWK_STATUS)}${Buffer.isBuffer(dest) ? ` for ${formatShortAddr(dest)}` : ''}`;
+        } else if (zcl?.cmd?.id?.[0] === 0x04 && Buffer.isBuffer(zcl.status)) { // Write Attributes Response
+          sent = submitted.findLast(sent => sent.zclSeqNo === zcl.cmd.tsn && nwk.src.equals(sent.dst16));
+          detail = `: write status ${formatStatus(zcl.status[0], ZCL_STATUS)}, ZCL sequence number ${zcl.cmd.tsn}`;
+        } else if (type === 'APS_ACK' && aps?.counter !== undefined) {
+          sent = submitted.findLast(sent => sent.apsCounter === aps.counter && nwk.src.equals(sent.dst16));
+          detail = `: APS counter ${aps.counter}`;
+        }
+        return `${sent ? `${label(sent)}: c` : 'Active sniffing: c'}aptured ${type} from ${formatShortAddr(nwk.src)} addressed to this adapter ${formatShortAddr(identity.src16)}${detail} (MAC ${formatShortAddr(wpan.src16 ?? [])} -> ${formatShortAddr(wpan.dst16 ?? [])})`;
+      }
+      return undefined;
+    }
+  };
+}

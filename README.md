@@ -313,7 +313,28 @@ Congratulations! You just set-up a fully local integration of your ViCare thermo
 
 ### 5. Optional: Enable Thermostat Writes
 
-Use [Ember Router](https://github.com/kristian/ember-router) to send thermostat commands from MQTT to the ViCare network. ViLocal still reads attributes from sniffed traffic. You can use separate adapters or share one Ember adapter by alternating between capture and writes.
+Use [Ember Router](https://github.com/kristian/ember-router) to send thermostat commands from MQTT to the ViCare network. ViLocal still reads attributes from sniffed traffic. You can use two adapters, alternate one Ember adapter between capture and writes, or — with a single adapter — send commands directly while sniffing continues (active sniffing).
+
+#### Choosing a write mode
+
+ViLocal supports three ways to get a command onto the ViCare network. All of them keep passive capture as the source of truth for state; they differ in how the command is transmitted.
+
+- **Two adapters (Ember Router).** One adapter sniffs, a second runs `ember-router` as a joined router. Both run continuously.
+  - *Pros:* the most robust and lowest-latency option; capture is never interrupted, so write responses are observed immediately; Ember Router handles routing, retries and delivery confirmation, and reports whether a write succeeded. Not experimental.
+  - *Cons:* needs a second EmberZNet adapter. The adapter must use coordinator firmware and not router firmware, which might [cause issues](https://github.com/Nerivec/ember-zli/wiki/Router) in long-term operation.
+  - See [Separate Capture and Write Adapters](#separate-capture-and-write-adapters).
+- **One adapter, Ember Router shared mode.** A single adapter alternates: `start.sh` stops the sniffer, runs a short `ember-router write`, then resumes the sniffer.
+  - *Pros:* needs only one adapter; still benefits from Ember Router's routing, retries and delivery confirmation during the write.
+  - *Cons:* capture pauses for each write (around a second or more), so ViLocal can miss the write and the thermostat's response — `optimistic_climate_control` is recommended; the repeated mode switch adds latency and wear; experimental.
+  - See [Shared Capture and Write Adapter](#shared-capture-and-write-adapter).
+- **One adapter, active sniffing.** A single adapter captures and sends at the same time: ViLocal passes each command to `ember-sniff`, which sends it without interrupting the capture.
+  - *Pros:* needs only one adapter and never stops capturing, so the write and its response are observed without a gap and no mode switch is involved.
+  - *Cons:* the adapter sends without Ember Router's help, so each command must reach the next router, or the device itself, in direct radio range of the adapter, and the adapter cannot answer the network while sniffing. Requires a token backup of the adapter and is experimental.
+  - See [Single Adapter via Active Sniffing](#single-adapter-via-active-sniffing).
+
+If you have a spare adapter, prefer two adapters. With a single adapter, choose active sniffing when uninterrupted capture matters and your devices are within direct range, or Ember Router shared mode when you need its routing and delivery confirmation.
+
+Active sniffing starts from the same set-up: pair the adapter as a router once with Ember Router, as described below. Then back up its tokens and switch it over, see [Single Adapter via Active Sniffing](#single-adapter-via-active-sniffing).
 
 #### Set Up Ember Router
 
@@ -322,7 +343,7 @@ The examples use Ember Router 2.4.2 or later. `--answer-coordinator-requests` an
 Pass the manufacturer code used during pairing when resuming the router. The writing adapter needs EmberZNet coordinator (NCP) firmware so Ember Router can operate it as a Zigbee router. For a shared setup, pair the adapter you will also use for sniffing. Stop any process using that adapter before pairing. If it already has saved router membership on the target network, skip to the optional check in step 5.
 
 ```bash
-npm install -g 'ember-router@^2.4.2'
+npm install -g 'ember-router'
 ADAPTER=tcp://192.168.1.43:6638
 ```
 
@@ -374,8 +395,8 @@ pass_through_format = "ember-router"
 
 - `named_pipe` is the capture FIFO used by `start.sh`. The launcher uses Bash, `mkfifo`, and `setsid`. For either FIFO option, use a single-quoted literal path or a double-quoted path without escapes.
 - `pass_through_commands` defaults to `true`. With pipe forwarding, this sends commands on ViLocal's stdout. Set it to a separate FIFO path, such as `"/run/vicare_commands.fifo"`, to route commands through that FIFO. The launcher reads the command FIFO exclusively. It can use an existing FIFO and rejects regular files at either path. Set the option to `false` to disable forwarding Home Assistant commands. With `--router`, set `router_requests = false` under `[mqtt]` to disable on-demand MQTT reads and writes as well.
-- `pass_through_format` determines what ViLocal emits. Select `"ember-router"` to send binary packets directly to Ember Router 2.1 or later. Select `"json"` to send newline-delimited JSON to other consumers.
-- `ember_router_sequence_file` stores the ZCL transaction number across ViLocal restarts. It defaults to `".ember-router-seq"` in the directory where you start ViLocal. You can use a relative or absolute path, such as `"/var/lib/vilocal/ember-router-seq"` for a service. The parent directory must exist and be writable. Use a separate file for each ViLocal instance.
+- `pass_through_format` determines what ViLocal emits. Select `"ember-router"` to send binary packets directly to Ember Router 2.1 or later. Select `"json"` to send newline-delimited JSON to other consumers. Select `"active-sniffing"` to send commands through the same `ember-sniff` adapter that captures — see [Single Adapter via Active Sniffing](#single-adapter-via-active-sniffing).
+- `ember_zcl_seq_file` stores the ZCL transaction number across ViLocal restarts, shared by every write path. It defaults to `".ember-zcl-seq"` in the directory where you start ViLocal. You can use a relative or absolute path, such as `"/var/lib/vilocal/ember-zcl-seq"` for a service. The parent directory must exist and be writable. Use a separate file for each ViLocal instance. The former `ember_router_sequence_file` setting is still read, with a warning, when `ember_zcl_seq_file` is not set.
 
 #### Separate Capture and Write Adapters
 
@@ -439,6 +460,53 @@ optimistic_climate_control = true
 ```
 
 Restart ViLocal to republish the Home Assistant discovery configuration. Captured setpoint reports can correct the display. When using `--router`, a successful Zigbee write acknowledgment also updates the MQTT state topic and the separate heating setpoint sensor. [Home Assistant MQTT climate documentation](https://www.home-assistant.io/integrations/climate.mqtt/#optimistic-mode)
+
+#### Single Adapter via Active Sniffing
+
+Active sniffing lets **one** adapter capture and send at the same time, without switching modes or re-joining the network. ViLocal passes each command to `ember-sniff`, which sends it while it keeps capturing, so capture and state updates continue throughout.
+
+ViLocal sends as the adapter itself, using the router identity stored in the adapter's **token backup**; it never poses as Vitoconnect or any other device. This needs Ember Router 2.6 or later (for the `tokens` command) and `ember-sniff` 1.6 or later.
+
+The adapter must already be a joined router on the ViCare network — pair it exactly as in [Set Up Ember Router](#set-up-ember-router) above. Then, with the adapter idle (not being sniffed or driven), back up its tokens:
+
+```bash
+ember-router tokens -p "$ADAPTER" -o router_tokens_backup.nvm3 --log-level info
+```
+
+Keep that file private — it contains the network key.
+
+> [!IMPORTANT]
+> The token backup holds the adapter's router identity, and with active sniffing ViLocal takes it over: it updates the file with every command it sends. Only one side may use this identity at a time, so **do not start Ember Router on this adapter while ViLocal uses it.** The adapter itself would not know about ViLocal's commands, and the network would ignore its messages. Hand the identity over whenever you switch:
+>
+> - **To Ember Router:** stop ViLocal and `ember-sniff`, then restore the file ViLocal kept up to date (the backup, or `token_state_file` if you set one) to the adapter with `ember-zli stack token restore`.
+> - **Back to active sniffing:** stop Ember Router, create a fresh backup with `ember-router tokens` as above, then start ViLocal again.
+
+Configure ViLocal (in `local_config.toml` if present, or `config.toml`):
+
+```toml
+named_pipe = "/run/vicare_sniff.fifo"
+pass_through_commands = "/run/vicare_commands.fifo"
+pass_through_format = "active-sniffing"
+
+[active_sniffing]
+# the token backup created above
+token_file = "router_tokens_backup.nvm3"
+# optional: keep ViLocal's state in a separate file instead (defaults to token_file)
+# token_state_file = "router_tokens_backup.nvm3"
+```
+
+- `token_file` is the backup you just created. ViLocal keeps it up to date with every command it sends, so a restart continues where ViLocal stopped and the file is always ready to hand back to Ember Router. To leave the backup itself unchanged, set `token_state_file` to a separate file; ViLocal then keeps its state there.
+- `pass_through_commands` must be a **FIFO path** (not `true`): `start.sh` starts a single `ember-sniff` that sends the commands from that FIFO and captures into `named_pipe`.
+
+Launch with a single adapter. `start.sh` starts one `ember-sniff` for both capturing and sending, and adds its `--send` option for you:
+
+```bash
+./start.sh ember-sniff -p tcp://192.168.1.42:6638 -c 19
+```
+
+ViLocal sends each command a single hop. Battery-powered thermostats receive messages through a nearby router, so ViLocal hands a thermostat's command to the router it last saw the thermostat use, and sends to other devices directly. That router or device must be within direct radio range of the adapter. After startup, ViLocal needs to see some traffic from a device before it can reach it, so allow a few minutes. A sent command is a *requested* change until the thermostat reports the new value. Enable `optimistic_climate_control = true` so Home Assistant shows the requested setpoint immediately. Active sniffing is experimental; verify on your adapter and firmware.
+
+To check what happened to a command, look at the stderr output. ViLocal logs it with the prefix `Active sniffing:`, depending on `log_level`: problems at `"warn"` (the default), every command it sends at `"info"`, and what the capture then shows of each command at `"verbose"`. With `-vv`, `ember-sniff` also logs everything it sends.
 
 ### Read and Write Zigbee Attributes over MQTT
 

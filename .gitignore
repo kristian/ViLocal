@@ -14,4 +14,11 @@
 
 local_config.toml
 package.tgz
-/.ember-router-seq
+/.ember-zcl-seq
+
+# NVM3 token backups carry the network key — never commit or publish them
+*.nvm3
+*.nvm3.tmp
+
+# capture and debug logs contain network traffic
+*.log

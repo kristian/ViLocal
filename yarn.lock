@@ -887,10 +887,10 @@ __metadata:
   languageName: node
   linkType: hard
 
-"binary-parser@npm:^3.0.0":
-  version: 3.0.0
-  resolution: "binary-parser@npm:3.0.0"
-  checksum: 10c0/c0c264f99323db7df9f78884885da67aa73d295fb1641bd7090941d8bd83eec64ffe4f2a199c22da2fd4028d80e4f6c8cd89993d2964eb3e35d513beda1bed3f
+"binary-parser-codec@npm:^1.0.1":
+  version: 1.0.1
+  resolution: "binary-parser-codec@npm:1.0.1"
+  checksum: 10c0/ae82e73f649c95b5723e7c4a29e5f13a9e01183d94e05acf18d2582237c099e713c8aef23b27981ff67db77e09029da1f9cf7876ec71b058d61417ed8fe39e07
   languageName: node
   linkType: hard
 
@@ -3084,11 +3084,12 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "vilocal@workspace:."
   dependencies:
+    binary-parser-codec: "npm:^1.0.1"
     buffer-to-str: "npm:^1.0.0"
     ember-router: "npm:^2.4.2"
     mqtt: "npm:^5.16.1"
     smol-toml: "npm:^1.9.1"
-    zbtk: "npm:^3.1.1"
+    zbtk: "npm:^3.2.1"
   bin:
     vilocal: ./index.js
   languageName: unknown
@@ -3394,11 +3395,11 @@ __metadata:
   languageName: node
   linkType: hard
 
-"zbtk@npm:^3.1.1":
-  version: 3.1.1
-  resolution: "zbtk@npm:3.1.1"
+"zbtk@npm:^3.2.1":
+  version: 3.2.1
+  resolution: "zbtk@npm:3.2.1"
   dependencies:
-    binary-parser: "npm:^3.0.0"
+    binary-parser-codec: "npm:^1.0.1"
     cap-decoders: "npm:^0.2.0"
     es-main: "npm:^1.4.0"
     mqtt: "npm:^5.16.1"
@@ -3408,7 +3409,7 @@ __metadata:
     yargs: "npm:^18.2.0"
   bin:
     zbtk: ./cli.js
-  checksum: 10c0/7e4fd448fd09463a2c53d5e88ca2b90cb2dc3ac3fc85515187061a2fb8d1fac6c4603f1348f261dd1f280d6438b31a7069905ac7e665cdb9250f1e6ea8bee11a
+  checksum: 10c0/5d9cd715bc4b35175941edf5962a57d35c1ae92ff6fa0adc5cb0f5e3d7bff5704a74a6690ec9e2dc5747005e608f3811a98b8b3bd41f90dc3cd3c4dd17cd0e20
   languageName: node
   linkType: hard
 

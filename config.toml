@@ -31,11 +31,30 @@ optimistic_climate_control = false
 # whether to pass through commands received on the MQTT device discovery command topics
 # if set to true commands will be sent to stdout. a string sets the name of a named pipe, commands will be sent through that pipe instead
 pass_through_commands = true
-# format of the pass-through output, one of "json" or "ember-router" for use with the ember-router 2.1+ binary packet format
+# format of the pass-through output, one of:
+#   "json" - newline-delimited JSON command objects
+#   "ember-router" - the ember-router 2.1+ binary packet format
+#   "active-sniffing" - commands sent by ember-sniff through the same adapter it captures with (see the README)
 pass_through_format = "json"
 
-# file storing the ZCL sequence for ember-router writes
-ember_router_sequence_file = ".ember-router-seq"
+# file storing the ZCL transaction sequence for pass-through writes
+ember_zcl_seq_file = ".ember-zcl-seq"
+
+# [active_sniffing]
+# only used when pass_through_format = "active-sniffing": ViLocal sends commands as the adapter itself,
+# using the router identity stored in the adapter's token backup (created with `ember-router tokens`).
+# ViLocal takes this identity over: don't start ember-router on the adapter while ViLocal uses it, see
+# the README for how to switch between the two.
+#
+# path to the adapter's token backup
+# token_file = "router_tokens_backup.nvm3"
+# where ViLocal keeps its state, updated with every command it sends (defaults to token_file, so the file
+# is always ready to restore to the adapter with `ember-zli stack token restore`). a separate state file
+# leaves token_file unchanged: once it exists, ViLocal resumes from it, never below token_file.
+# token_state_file = "router_tokens_backup.nvm3"
+#
+# for a single adapter set pass_through_commands above to a FIFO path (not true): start.sh then starts one
+# ember-sniff that sends the commands from that FIFO and captures into named_pipe.
 
 [mqtt]
 

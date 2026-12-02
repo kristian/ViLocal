@@ -73,6 +73,11 @@ else
   die 'neither local_config.toml nor config.toml found'
 fi
 
+# migrate the ZCL sequence dotfile from its old router-specific name
+if [[ -f ./.ember-router-seq && ! -e ./.ember-zcl-seq ]]; then
+  mv ./.ember-router-seq ./.ember-zcl-seq
+fi
+
 # Read scalar settings from the root of the TOML file.
 config_value() {
   sed -nE "/^[[:space:]]*\[/q; s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*(.*)$/\1/p" "$CONFIG_FILE"
@@ -106,6 +111,11 @@ else
   REDIRECT_STDOUT=false
   COMMAND_FIFO="$(quoted_path "$PASS_THROUGH")" && [[ -n "$COMMAND_FIFO" ]] ||
     die "pass_through_commands must be true, false or a quoted FIFO path in $CONFIG_FILE"
+fi
+
+if [[ "$PASS_THROUGH_FORMAT" == active-sniffing ]] && ((${#FORWARD_CMD[@]})); then
+  # the capture process itself reads the command FIFO, so there is no writer to forward to
+  die 'pass_through_format = "active-sniffing" sends through the capture process and cannot be combined with --forward.'
 fi
 
 if ((KEEPALIVE_MINUTES > 0)) && ! $SHARED; then
@@ -286,7 +296,14 @@ if $SHARED; then
   verbose "Shared-adapter helper started (PID $!)"
   PIDS+=("$!")
 else
-  setsid "${PIPE_CMD[@]}" > "$FIFO" &
+  if [[ "$PASS_THROUGH_FORMAT" == active-sniffing && -n "$COMMAND_FIFO" ]]; then
+    # single adapter: one ember-sniff process reads outbound frames (hex) from the
+    # command FIFO on stdin while it streams captured PCAP on stdout; --send makes
+    # it transmit them (without it, ember-sniff never reads stdin)
+    setsid "${PIPE_CMD[@]}" --send < "$COMMAND_FIFO" > "$FIFO" &
+  else
+    setsid "${PIPE_CMD[@]}" > "$FIFO" &
+  fi
   PIDS+=("$!")
   verbose "Capture process started (PID $!)"
 
@@ -303,10 +320,11 @@ else
       setsid "${FORWARD_CMD[@]}" < "$COMMAND_FIFO" >/dev/null &
     fi
     PIDS+=("$!")
-  elif [[ -n "$COMMAND_FIFO" ]]; then
+  elif [[ -n "$COMMAND_FIFO" && "$PASS_THROUGH_FORMAT" != active-sniffing ]]; then
     setsid cat -- "$COMMAND_FIFO" &
     PIDS+=("$!")
   fi
+  # for active-sniffing the capture process (ember-sniff) consumes the command FIFO itself
 
   start_vilocal
 fi

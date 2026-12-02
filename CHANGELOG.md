@@ -2,6 +2,16 @@
 
 This file documents all *major & minor* releases. For revisions, please consult the [commit history](https://github.com/kristian/ViLocal/commits/main).
 
+## [3.8] - 2026-12-01
+
+Add an active-sniffing write mode so a single EmberZNet adapter can sniff and transmit at the same time, without switching modes or re-joining the network. Select it with `pass_through_format = "active-sniffing"` and an `[active_sniffing]` section. ViLocal builds and network-secures each IEEE 802.15.4 frame locally from the adapter's NVM3 token backup — using the adapter's own identity and the outgoing frame counters read from that file — and streams the frame to `ember-sniff`, which transmits it with `mfglibInternalSendPacket`. The frame counters are advanced and persisted back into the token backup on every send, so a restart never reuses a counter and the backup stays re-importable into a router. Requires Ember Router 2.6 (its `tokens` command creates the backup) and Ember Sniff 1.6. Frames for sleepy end devices are handed to the parent router the device was last seen polling, and ViLocal reports MAC acknowledgments, relays and replies for its frames from the capture.
+
+Rename the ZCL sequence file from `.ember-router-seq` to `.ember-zcl-seq` (`ember_zcl_seq_file`), now shared by every write path. `start.sh` renames an existing `.ember-router-seq` on first launch. A configured `ember_router_sequence_file` is still read, with a deprecation warning.
+
+Upgrade ZBTK to 3.2 for packet serialization.
+
+The npm package now contains only the files the `vilocal` command needs.
+
 ## [3.7] - 2026-11-25
 
 Add German device and entity labels for Home Assistant MQTT discovery. English remains the default. Set the `LANGUAGE` environment variable to `de` before starting ViLocal to use German labels. Configured names and suggested areas are used as entered.
