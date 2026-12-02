@@ -616,6 +616,13 @@ test('a write that is superseded or given up is not read back, and a read never 
   assert.ok(!sent.some(info => info.label.startsWith('read-back')));
 });
 
+test('a newer read of the same attribute supersedes a pending one, e.g. a poll by a read-back', async () => {
+  const { sniffer, logs } = await sendingSniffer();
+  await sniffer.send({ ...SEND, payload: READ_ZCL, label: 'poll of 0x0201/0x0012' });
+  await sniffer.send({ ...SEND, payload: '104400' + '1200', label: 'read-back of 0x0201/0x0012' });
+  assert.deepEqual(logs, ['Active sniffing: no longer resending poll of 0x0201/0x0012: superseded by a newer read']);
+});
+
 test('with read_after_write = false a delivered write is not read back', async () => {
   const { sniffer, sent } = await sendingSniffer({ deliveryTimeoutMs: 30, readAfterWrite: false });
   const write = await sniffer.send({ ...SEND, readBack: async () => READ_ZCL });

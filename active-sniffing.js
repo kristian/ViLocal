@@ -343,7 +343,7 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
     for (const older of pending) {
       if (older.target === newer.target) {
         settle(older);
-        log.info(`Active sniffing: no longer resending ${older.label}: superseded by a newer write`);
+        log.info(`Active sniffing: no longer resending ${older.label}: superseded by a newer ${newer.zcl.cmd?.id?.[0] === 0x00 ? 'read' : 'write'}`);
       }
     }
     pending.add(newer);

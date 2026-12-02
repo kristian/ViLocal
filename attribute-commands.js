@@ -91,6 +91,27 @@ function confirmedValue(reply, action, attrId, seqNo, written) {
   throw new Error('Unexpected Zigbee attribute response.');
 }
 
+// Poll devices in turn: each about once per `intervalSeconds`, one read at a time, spread evenly over the
+// interval (as Vitoconnect polls its devices' diagnostics). `devices()` is asked at the start of every
+// round, so devices that become known join the next one. Returns a function that stops polling.
+export function startAttributePolling({ intervalSeconds, devices, read, log = console.warn }) {
+  let timer, round = [], spacing;
+  function next() {
+    if (!round.length) {
+      round = [...devices()];
+      spacing = intervalSeconds * 1000 / Math.max(round.length, 1);
+    }
+    if (round.length) {
+      const device = round.shift();
+      new Promise(resolve => resolve(read(device))).catch(error => log(`Could not poll an attribute: ${error.message}`));
+    }
+    timer = setTimeout(next, spacing);
+    timer.unref?.();
+  }
+  next();
+  return () => clearTimeout(timer);
+}
+
 function parseManufacturerCode(code) {
   if (code === undefined || (Number.isInteger(code) && code >= 0 && code <= 0xffff)) {
     return code;

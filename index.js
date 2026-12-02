@@ -27,7 +27,7 @@ import { fromHex, toHex, reverseEndian } from 'zbtk/utils';
 import { encodePacket } from 'ember-router';
 import { eui as formatEui } from 'zbtk/format';
 import { createRouterClient } from 'ember-router/client';
-import { subscribeAttributeCommands, attributeCommand } from './attribute-commands.js';
+import { subscribeAttributeCommands, attributeCommand, startAttributePolling } from './attribute-commands.js';
 import { createActiveSniffer, formatShortAddr } from './active-sniffing.js';
 import { keepaliveReports, parseKeepaliveSeconds, startKeepalive } from './router-keepalive.js';
 import { formatDeviceKey, parseDeviceKey } from './device-key.js';
@@ -136,7 +136,7 @@ const mqttConnected = async () => {
 await mqttConnected(); // set ViLocal online
 mqttClient.on('connect', mqttConnected);
 
-const knownDevices = new Set();
+const knownDevices = new Map(); // hex EUI -> { eui, type, unpublished }, unpublished: true if not published to discovery
 /**
  * Publish a device to Home Assistant's MQTT discovery service.
  *
@@ -188,7 +188,7 @@ async function publishDevice(eui, type, id, options) {
   const name = options?.name ?? (type === TYPE_FLOOR_THERMOSTAT ? `${genericName} ${endpoint}` : genericName);
 
   // add device to the known devices list
-  knownDevices.add(hexEui);
+  knownDevices.set(hexEui, { eui, type });
 
   function discoveryComponent(suffix, platform, options) {
     if (options === undefined) {
@@ -739,6 +739,38 @@ if (passThrough) {
       throw new Error(`Unsupported pass_through_format: ${config.pass_through_format}`);
   }
 
+  // The thermostats never report External Window Open, and Vitoconnect never reads it, so poll it for the
+  // Home Assistant switch, e.g. after a restart: each thermostat with a known NWK address about every
+  // 3 minutes, one at a time, as Vitoconnect polls its devices' diagnostics. Only where ViLocal can send a
+  // read: with --router (the reply is published) or active sniffing (the capture publishes the response).
+  if (router || activeSniffer) {
+    const pollSeconds = 180;
+    const pollExternalWindowOpen = async eui => {
+      const formattedEui = formatEui(eui), addr = findDeviceAddr(eui);
+      try {
+        const { payload, confirm } = attributeCommand('read', 0x0201, 0x4003, await nextZclSeqNo(), undefined,
+          { mfgCode: defaultMfgCode });
+        if (router) {
+          const reply = await router.request({ destination: addr.readUInt16BE(0), destinationEndpoint: 1, profileId: 260, clusterId: 0x0201, payload });
+          await pubAttr(formattedEui, '0x0201', '0x4003', confirm(reply));
+        } else {
+          await activeSniffer.send({ addr, payload, cluster: 0x0201, label: `poll of 0x0201/0x4003 for ${formattedEui}` });
+        }
+      } catch (error) {
+        logger.warn(`Could not poll External Window Open of ${formattedEui}: ${error.message}`);
+      }
+    };
+    const startPolling = () => startAttributePolling({
+      intervalSeconds: pollSeconds,
+      devices: () => [...knownDevices.values()]
+        .filter(({ eui, type, unpublished }) => type === TYPE_THERMOSTAT && !unpublished && findDeviceAddr(eui))
+        .map(({ eui }) => eui),
+      read: pollExternalWindowOpen,
+      log: logger.warn
+    });
+    activeSniffer ? activeSniffer.capturing.then(startPolling) : startPolling();
+  }
+
   let resendMessage;
   process.on('SIGUSR2', () => {
     resendMessage && resendMessage();
@@ -871,7 +903,7 @@ capEmitter.on('attribute', async function(attr, context) {
     } else {
       // add it to the known-device list anyways / without publishing it to
       // device discovery, in order to not repeat log outputs for this device
-      knownDevices.add(hexEui);
+      knownDevices.set(hexEui, { eui, type, unpublished: true });
     }
   }
 });
