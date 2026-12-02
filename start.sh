@@ -2,8 +2,7 @@
 set -euo pipefail
 
 usage() {
-  echo 'Usage: start.sh [-v|--verbose] [--router-keepalive MINUTES] CAPTURE [ARGS...] or start.sh [-v|--verbose] [--shared-adapter [--router-keepalive MINUTES]] {--forward WRITER [ARGS...] | --router EMBER_ROUTER [ARGS...]} -- CAPTURE [ARGS...]'
-  echo '(--router-keepalive without --shared-adapter requires pass_through_format = "active-sniffing")'
+  echo 'Usage: start.sh [-v|--verbose] CAPTURE [ARGS...] or start.sh [-v|--verbose] [--shared-adapter] {--forward WRITER [ARGS...] | --router EMBER_ROUTER [ARGS...]} -- CAPTURE [ARGS...]'
 }
 
 die() {
@@ -18,17 +17,11 @@ fi
 
 VERBOSE=false
 SHARED=false
-KEEPALIVE_MINUTES=0
-KEEPALIVE_LISTEN_SECONDS=5
 while true; do
   case "${1:-}" in
     -v|--verbose) VERBOSE=true ;;
     --shared-adapter) SHARED=true ;;
-    --router-keepalive)
-      [[ "${2:-}" =~ ^[1-9][0-9]{0,8}$ ]] || die '--router-keepalive requires a positive whole number of minutes.'
-      KEEPALIVE_MINUTES=$2
-      shift
-      ;;
+    --router-keepalive) die '--router-keepalive was removed in ViLocal 3.9; drop it and its minutes from your launch command.' ;;
     *) break ;;
   esac
   shift
@@ -119,15 +112,6 @@ if [[ "$PASS_THROUGH_FORMAT" == active-sniffing ]] && ((${#FORWARD_CMD[@]})); th
   die 'pass_through_format = "active-sniffing" sends through the capture process and cannot be combined with --forward.'
 fi
 
-if ((KEEPALIVE_MINUTES > 0)) && ! $SHARED; then
-  if [[ "$PASS_THROUGH_FORMAT" == active-sniffing && -n "$COMMAND_FIFO" ]] && ((${#ROUTER_CMD[@]} + ${#FORWARD_CMD[@]} == 0)); then
-    # actively sniffing, ViLocal sends the keepalive itself through the capture process
-    export VILOCAL_ROUTER_KEEPALIVE_SECONDS=$((KEEPALIVE_MINUTES * 60))
-  else
-    die '--router-keepalive requires --shared-adapter with --forward or --router, or pass_through_format = "active-sniffing".'
-  fi
-fi
-
 if $SHARED && [[ ! "$(config_value optimistic_climate_control)" =~ ^true[[:space:]]*(#.*)?$ ]]; then
   echo "Warning: Shared-adapter mode pauses capture during writes. It is recommended to set optimistic_climate_control = true in $CONFIG_FILE to show requested setpoints immediately in Home Assistant." >&2
 fi
@@ -177,14 +161,13 @@ set_router_timeouts() {
   local arg option value
   local -A timeouts=(
     [--timeout]=45000 [--write-timeout]=15000 [--read-timeout]=5000 [--settle-delay]=0
-    [--listen-after-write]=$((KEEPALIVE_LISTEN_SECONDS * 1000))
   )
   while (($#)); do
     arg=$1
     shift
     option=${arg%%=*}
     case "$option" in
-      --timeout|--write-timeout|--read-timeout|--settle-delay|--listen-after-write)
+      --timeout|--write-timeout|--read-timeout|--settle-delay)
         if [[ "$arg" == *=* ]]; then
           value=${arg#*=}
         elif (($#)); then
@@ -201,7 +184,7 @@ set_router_timeouts() {
         else
           continue
         fi
-        if ((value <= 300000)) && [[ $option == --settle-delay || $option == --listen-after-write || $value -ge 100 ]]; then
+        if ((value <= 300000)) && [[ $option == --settle-delay || $value -ge 100 ]]; then
           timeouts[$option]=$value
         fi
         ;;
@@ -218,13 +201,6 @@ set_router_timeouts() {
     local startup_seconds=$(( (timeouts[--timeout] + 999) / 1000 + 15 ))
     local request_seconds=$((startup_seconds + reply_seconds))
     client_seconds=$((client_seconds + startup_seconds))
-    if ((KEEPALIVE_MINUTES > 0)); then
-      # Budget one APS delivery timeout each for the Basic and Identify reports.
-      local keepalive_ms=$((2 * write_ms + timeouts[--listen-after-write]))
-      local keepalive_seconds=$((startup_seconds + (keepalive_ms + 999) / 1000))
-      export ROUTER_REQUEST_TIMEOUT="${keepalive_seconds}s"
-      client_seconds=$((client_seconds + keepalive_seconds + 10))
-    fi
     if ((${#ROUTER_CMD[@]})); then
       local settle_seconds=$(( (timeouts[--settle-delay] + 999) / 1000 ))
       export SHARED_ROUTER_REQUEST_TIMEOUT="$((request_seconds + settle_seconds))s"
@@ -257,10 +233,6 @@ if ((${#ROUTER_CMD[@]})); then
 elif [[ ${#FORWARD_CMD[@]} -gt 0 ]] && $REDIRECT_STDOUT; then
   TEMP_DIR="$(mktemp -d)"
   COMMAND_FIFO="$TEMP_DIR/commands"
-fi
-
-if ((KEEPALIVE_MINUTES > 0 && ${#FORWARD_CMD[@]} > 0)) && [[ "$PASS_THROUGH_FORMAT" == ember-router ]]; then
-  set_router_timeouts "${FORWARD_CMD[@]:1}"
 fi
 
 if [[ -n "$COMMAND_FIFO" ]]; then
@@ -296,9 +268,7 @@ if $SHARED; then
   elif [[ "$PASS_THROUGH_FORMAT" == ember-router ]]; then
     SHARED_ARGS+=(--binary)
   fi
-  VILOCAL_PID="$VILOCAL_PID" ROUTER_KEEPALIVE_SECONDS="$((KEEPALIVE_MINUTES * 60))" \
-    ROUTER_KEEPALIVE_LISTEN_SECONDS="$KEEPALIVE_LISTEN_SECONDS" \
-    setsid bash "$(dirname "$0")/start-shared.sh" "${SHARED_ARGS[@]}" "${SHARED_WRITER[@]}" -- "${PIPE_CMD[@]}" < "$SHARED_INPUT" > "$FIFO" &
+  VILOCAL_PID="$VILOCAL_PID" setsid bash "$(dirname "$0")/start-shared.sh" "${SHARED_ARGS[@]}" "${SHARED_WRITER[@]}" -- "${PIPE_CMD[@]}" < "$SHARED_INPUT" > "$FIFO" &
   verbose "Shared-adapter helper started (PID $!)"
   PIDS+=("$!")
 else

@@ -447,18 +447,18 @@ Use `--shared-adapter` with `--forward` and pass the **same adapter address** to
   /usr/bin/ember-sniff -p tcp://192.168.1.42:6638 -c 19
 ```
 
-Use `ember-router write` as shown above with `--forward` so capture resumes when the writer exits. Enable keepalive for a shared socket with `--router-keepalive`.
+Use `ember-router write` as shown above with `--forward` so capture resumes when the writer exits. For a shared socket, use `--router`:
 
 ```bash
-./start.sh --shared-adapter --router-keepalive 60 \
+./start.sh --shared-adapter \
   --router ember-router -p tcp://192.168.1.42:6638 \
   -m UBISYS_TECHNOLOGIES_GMBH --answer-coordinator-requests -- \
   /usr/bin/ember-sniff -p tcp://192.168.1.42:6638 -c 19
 ```
 
-For socket requests, the launcher runs `ember-router read`, which waits five seconds after network resume by default. You can set `--settle-delay` in milliseconds on the router command to override this delay. Capture resumes after the reply or a timeout. The request deadline also allows for network startup and for a keepalive already in progress.
+For socket requests, the launcher runs `ember-router read`, which waits five seconds after network resume by default. You can set `--settle-delay` in milliseconds on the router command to override this delay. Capture resumes after the reply or a timeout. The request deadline also allows for network startup.
 
-You can also put `--router-keepalive 60` before binary `--forward ember-router write`. The paired router sends two reports to Vitoconnect at startup and after 60 minutes without a router command. The Basic report includes ZCL Version, Application Version, Hardware Version, Model Identifier, Power Source, Manufacturer Name, and Cluster Revision. A separate manufacturer-specific Identify report sends the inactive value for attribute `0x4000` under code `0x1221`. By default, the router listens for five seconds after both writes finish so `--answer-coordinator-requests` can answer follow-up requests before capture resumes. An explicit `--listen-after-write` on a binary `--forward` writer sets this window. Keepalive is off by default.
+The router is only on the network while it sends a command. In between, the adapter captures and cannot answer Vitoconnect, so the ViCare app may show the router as timed out. If this matters to you, use a separate write adapter or [active sniffing](#single-adapter-via-active-sniffing).
 
 ViLocal and its MQTT connection stay up during the switch. Shared mode is experimental. Test repeated switches on your adapter and firmware to confirm capture resumes and the saved network remains usable.
 
@@ -522,10 +522,10 @@ token_file = "router_tokens_backup.nvm3"
 Launch with a single adapter. `start.sh` starts one `ember-sniff` for both capturing and sending, and adds its `--send` option for you:
 
 ```bash
-./start.sh --router-keepalive 60 ember-sniff -p tcp://192.168.1.42:6638 -c 19
+./start.sh ember-sniff -p tcp://192.168.1.42:6638 -c 19
 ```
 
-The adapter stays registered as a router with Vitoconnect but cannot answer it while sniffing, so the ViCare app eventually shows the router as timed out. With `--router-keepalive MINUTES`, ViLocal sends the same [router keepalive](#shared-capture-and-write-adapter) as Ember Router, once capture runs and then every interval. Unlike Ember Router, it cannot answer Vitoconnect's follow-up requests. Keepalive is off by default.
+The adapter stays registered as a router with Vitoconnect but cannot answer it while sniffing, so the ViCare app eventually shows the router as timed out.
 
 ViLocal sends each command a single hop. Battery-powered thermostats receive messages through a nearby router, so ViLocal hands a thermostat's command to the router it last saw the thermostat use, and sends to other devices directly. That router or device must be within direct radio range of the adapter. After startup, ViLocal needs to see some traffic from a device before it can reach it, so allow a few minutes.
 

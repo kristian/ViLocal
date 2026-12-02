@@ -54,21 +54,6 @@ relay_pid=
 writer_pid=
 command_relay_pid=
 write_timeout=30s
-keepalive_interval=${ROUTER_KEEPALIVE_SECONDS:-0}
-keepalive_listen_seconds=${ROUTER_KEEPALIVE_LISTEN_SECONDS:-5}
-keepalive_seq_no=$((RANDOM & 0xff))
-
-keepalive_args=()
-if [[ -n "$SOCKET" ]] && ((keepalive_interval)); then
-  # keepalive uses write, which does not wait for a ZCL reply.
-  for ((i = 1; i < ${#writer[@]}; i++)); do
-    case "${writer[i]}" in
-      --read-timeout|--expect|--settle-delay) ((i += 1)) ;;
-      --read-timeout=*|--expect=*|--settle-delay=*) ;;
-      *) keepalive_args+=("${writer[i]}") ;;
-    esac
-  done
-fi
 
 # Stop the whole process group before giving the adapter to the next command.
 stop_group() {
@@ -164,14 +149,7 @@ use_router() {
 
   local deadline=$write_timeout
   local -a writer_args=("${writer[@]}")
-  if [[ "$operation" == 'router keepalive' ]] && $BINARY; then
-    deadline=${ROUTER_REQUEST_TIMEOUT:-$((90 + keepalive_listen_seconds))s}
-    if [[ -n "$SOCKET" ]]; then
-      writer_args=("${writer[0]}" write "${keepalive_args[@]}")
-    fi
-    # Keep the router available for coordinator requests after sending both reports.
-    writer_args=(env EMBER_ROUTER_LISTEN_AFTER_WRITE_MS="$((keepalive_listen_seconds * 1000))" "${writer_args[@]}")
-  elif [[ -n "$SOCKET" ]]; then
+  if [[ -n "$SOCKET" ]]; then
     deadline=${SHARED_ROUTER_REQUEST_TIMEOUT:-80s}
     writer_args=("${writer[0]}" read "${writer[@]:1}")
   fi
@@ -197,7 +175,6 @@ use_router() {
 
   verbose 'Starting capture'
   start_capture
-  next_keepalive=$((SECONDS + keepalive_interval))
 
   if [[ "$operation" == 'router request' ]]; then
     local reply=0000
@@ -211,25 +188,6 @@ use_router() {
     [[ ${VILOCAL_PID:-} =~ ^[1-9][0-9]*$ ]] &&
     kill -USR2 "$VILOCAL_PID" 2>/dev/null; then
     verbose 'Signaled ViLocal to retry its latest write'
-  fi
-}
-
-send_keepalive() {
-  # custom JSON writers still receive an empty input for the idle handoff.
-  if ! $BINARY; then
-    use_router /dev/null 'router keepalive'
-    return
-  fi
-
-  keepalive_seq_no=$(((keepalive_seq_no + 2) & 0xff))
-  if (
-    cd -- "$script_dir" &&
-      node --require ./.pnp.cjs --loader ./.pnp.loader.mjs --disable-warning=ExperimentalWarning ./router-keepalive.js "$keepalive_seq_no"
-  ) > "$command_file"; then
-    use_router "$command_file" 'router keepalive'
-  else
-    echo 'Warning: could not encode router keepalive' >&2
-    next_keepalive=$((SECONDS + keepalive_interval))
   fi
 }
 
@@ -260,14 +218,7 @@ else
   exec 3<&0
 fi
 
-if ((keepalive_interval)) && $BINARY; then
-  verbose 'Sending router keepalive before starting capture'
-  send_keepalive
-fi
-if [[ -z $capture_pid ]]; then
-  start_capture
-  next_keepalive=$((SECONDS + keepalive_interval))
-fi
+start_capture
 partial=
 while true; do
   check_capture
@@ -285,8 +236,5 @@ while true; do
       fi
       exit 0
     fi
-  fi
-  if ((keepalive_interval && SECONDS >= next_keepalive)); then
-    send_keepalive
   fi
 done
