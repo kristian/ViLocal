@@ -19,7 +19,7 @@ Due to the [zero-install](https://yarnpkg.com/features/caching#zero-installs) ap
 
 ### How does ViLocal work?
 
-ViLocal utilizes the [ZigBee Toolkit for Node.js](https://www.npmjs.com/package/zbtk) and a technique widely known as "ZigBee Sniffing" to capture any communication between the ViCare devices and the ViCare bridge / coordinator Vitoconnect. The downside being that specialized hardware (see [tested devices](https://github.com/kristian/zbtk/blob/main/docs/tested-capture-devices.md) of the ZigBee Toolkit) is required, in order to be able to sniff into the Viessmann ZigBee network. However, the major upside of this approach is, that it is *completely non-intrusive*, meaning, ViLocal doesn't interfere with any of the internal workings of your ViCare / Viessmann network and that is fully local / requires no connectivity to the internet or Viessmann's APIs. Passive capture is invisible to devices on the network.
+ViLocal utilizes the [ZigBee Toolkit for Node.js](https://www.npmjs.com/package/zbtk) and a technique widely known as "ZigBee Sniffing" to capture any communication between the ViCare devices and the ViCare bridge / coordinator Vitoconnect. The downside being that specialized hardware (see [Tested Devices](#tested-devices)) is required, in order to be able to sniff into the Viessmann ZigBee network. However, the major upside of this approach is, that it is *completely non-intrusive*, meaning, ViLocal doesn't interfere with any of the internal workings of your ViCare / Viessmann network and that is fully local / requires no connectivity to the internet or Viessmann's APIs. Passive capture is invisible to devices on the network.
 
 Any captured attributes are then sent to your local (or remote, heck...) MQTT Broker and can be consumed by any home automation software, like Home Assistant. ViLocal implements the [MQTT (Device) Discovery](https://www.home-assistant.io/integrations/mqtt/#mqtt-discovery) protocol, to expose any found and / or configured thermostats and climate sensors automatically. If configured with the Home Assistant MQTT integration, Home Assistant will automatically pick up all found devices and create sensors / entities for them.
 
@@ -313,7 +313,7 @@ Congratulations! You just set-up a fully local integration of your ViCare thermo
 
 ### 5. Optional: Enable Thermostat Writes
 
-Use [Ember Router](https://github.com/kristian/ember-router) to send thermostat commands from MQTT to the ViCare network. ViLocal still reads attributes from sniffed traffic. You can use two adapters, alternate one Ember adapter between capture and writes, or — with a single adapter — send commands directly while sniffing continues (active sniffing).
+Use [Ember Router](https://github.com/kristian/ember-router) to send thermostat commands from MQTT to the ViCare network. ViLocal still reads attributes from sniffed traffic. You can use two adapters, alternate one Ember adapter between capture and writes, or — with a single adapter — send commands directly while sniffing continues (active sniffing). See [Tested Devices](#tested-devices) for the adapters tested with each write mode.
 
 #### Choosing a write mode
 
@@ -329,7 +329,7 @@ ViLocal supports three ways to get a command onto the ViCare network. All of the
   - See [Shared Capture and Write Adapter](#shared-capture-and-write-adapter).
 - **One adapter, active sniffing.** A single adapter captures and sends at the same time: ViLocal passes each command to `ember-sniff`, which sends it without interrupting the capture.
   - *Pros:* needs only one adapter and never stops capturing, so the write and its response are observed without a gap and no mode switch is involved.
-  - *Cons:* the adapter sends without Ember Router's help, so each command must reach the next router, or the device itself, in direct radio range of the adapter, and the adapter cannot answer the network while sniffing. Requires a token backup of the adapter and is experimental.
+  - *Cons:* the adapter sends without Ember Router's help, so each command must reach the next router, or the device itself, in direct radio range of the adapter. ViLocal resends commands it does not see delivered, but the adapter cannot answer the network while sniffing. Requires a token backup of the adapter and is experimental.
   - See [Single Adapter via Active Sniffing](#single-adapter-via-active-sniffing).
 
 If you have a spare adapter, prefer two adapters. With a single adapter, choose active sniffing when uninterrupted capture matters and your devices are within direct range, or Ember Router shared mode when you need its routing and delivery confirmation.
@@ -639,6 +639,21 @@ When ViCare calibrates the valve, the thermostat moves through a series of posit
 >You can also try cycling Installation Mode. With the thermostat mounted, hold the operating button for about 3 seconds until -- appears. Then hold it again for at least 3 seconds until the temperature setpoint returns. If this starts a calibration sweep, ViLocal can use it to learn the valve’s range.
 >
 > Home Assistant shows the valve percentages once ViLocal has captured enough valve movement.
+
+## Tested Devices
+
+ViLocal reads all state from captured traffic, so every capture device the ZigBee Toolkit supports works for reading. See the ZigBee Toolkit's [list of tested capture devices](https://github.com/kristian/zbtk/blob/main/docs/tested-capture-devices.md) for set-up instructions. [Writing](#5-optional-enable-thermostat-writes) additionally needs an EmberZNet adapter. Ember Router runs it as a router on a separate or shared adapter. Active sniffing transmits through `ember-sniff` 1.6 or later.
+
+| Device | Reading | Writing via Ember Router | Writing via active sniffing |
+| --- | :---: | :---: | :---: |
+| [Ubisys IEEE 802.15.4 Wireshark USB Stick](https://github.com/kristian/zbtk/blob/main/docs/tested-capture-devices.md#ubisys-ieee-802154-wireshark-usb-stick) | ✅ | ➖ | ➖ |
+| [Generic CC2531 Dongle w/ TI Sniffer Firmware](https://github.com/kristian/zbtk/blob/main/docs/tested-capture-devices.md#generic-cc2531-dongle-w-ti-sniffer-firmware) | ✅ | ➖ | ➖ |
+| [SMLIGHT SLZB-06M](https://github.com/kristian/zbtk/blob/main/docs/tested-capture-devices.md#smlight-slzb-06m-ethernet-dongle) | ✅ | ✅ | ✅ |
+| SMLIGHT SLZB-06MU | ✅ | ✅ | ❔ |
+
+✅ tested and working · ❌ tested and not working · ❔ not tested yet · ➖ not supported: not an EmberZNet adapter, but it can capture next to a separate Ember Router adapter
+
+Tested a device not listed here, or a write mode marked ❔? Feel free to open a pull request.
 
 ## Author & Supporters
 
