@@ -504,9 +504,11 @@ Launch with a single adapter. `start.sh` starts one `ember-sniff` for both captu
 ./start.sh ember-sniff -p tcp://192.168.1.42:6638 -c 19
 ```
 
-ViLocal sends each command a single hop. Battery-powered thermostats receive messages through a nearby router, so ViLocal hands a thermostat's command to the router it last saw the thermostat use, and sends to other devices directly. That router or device must be within direct radio range of the adapter. After startup, ViLocal needs to see some traffic from a device before it can reach it, so allow a few minutes. A sent command is a *requested* change until the thermostat reports the new value. Enable `optimistic_climate_control = true` so Home Assistant shows the requested setpoint immediately. Active sniffing is experimental; verify on your adapter and firmware.
+ViLocal sends each command a single hop. Battery-powered thermostats receive messages through a nearby router, so ViLocal hands a thermostat's command to the router it last saw the thermostat use, and sends to other devices directly. That router or device must be within direct radio range of the adapter. After startup, ViLocal needs to see some traffic from a device before it can reach it, so allow a few minutes.
 
-To check what happened to a command, look at the stderr output. ViLocal logs it with the prefix `Active sniffing:`, depending on `log_level`: problems at `"warn"` (the default), every command it sends at `"info"`, and what the capture then shows of each command at `"verbose"`. With `-vv`, `ember-sniff` also logs everything it sends.
+ViLocal watches the capture to see whether each command arrives and resends it up to twice if it does not. A newer command for the same setting replaces an older one that is still pending, so an older value never overwrites a newer one. A sent command is a *requested* change until the thermostat reports the new value. Enable `optimistic_climate_control = true` so Home Assistant shows the requested setpoint immediately. Active sniffing is experimental; verify on your adapter and firmware.
+
+To check what happened to a command, look at the stderr output. ViLocal logs it with the prefix `Active sniffing:`, depending on `log_level`: problems such as a command it gives up on at `"warn"` (the default), every command it sends or resends at `"info"`, and what the capture then shows of each command at `"verbose"`. With `-vv`, `ember-sniff` also logs everything it sends.
 
 ### Read and Write Zigbee Attributes over MQTT
 

@@ -283,6 +283,179 @@ test('polls are attributed to queued frames oldest first, as the parent delivers
   assert.equal(frames.length, 3);
 });
 
+// --- send(): transmit, follow delivery, resend ---
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function until(predicate, what, ms = 2_000) {
+  for (const end = Date.now() + ms; !predicate();) {
+    assert.ok(Date.now() < end, `timed out waiting for ${what}`);
+    await sleep(5);
+  }
+}
+
+async function sendingSniffer({ deliveryTimeoutMs = 10_000, nonce = 7266, aps = 3 } = {}) {
+  const dir = await mkdtemp(join(tmpdir(), 'vilocal-'));
+  const file = join(dir, 'tokens.nvm3');
+  await writeFile(file, backupHex({ nonce, aps }));
+  const sent = [], logs = [];
+  const sniffer = await createActiveSniffer({
+    tokenFile: file, networkKey: TEST_KEY, deliveryTimeoutMs,
+    transmit: (frame, info) => sent.push(info), log: { info: line => logs.push(line), warn: line => logs.push(line) }
+  });
+  return { file, sniffer, sent, logs };
+}
+const SEND = { addr: CHILD_ADDR, payload: SETPOINT_ZCL, cluster: 0x0201, label: '0x0201/0x0012 for the test device' };
+const nwkStatus = (code, seqno = 30) => toUs('NWK_CMD_NWK_STATUS', { src: PARENT, seqno, cmd: { id: Buffer.from([0x03]), status: Buffer.from([code]), route: { dest: CHILD } } });
+const relayOf = info => ({ type: 'NWK_DATA', packet: { seq_no: 9, src16: info.nextHop, dst16: CHILD, zbee_nwk: { src: US, dst: CHILD, seqno: info.nwkSeqNo } } });
+
+test('send transmits once and a relay settles it: no resend', async () => {
+  const { sniffer, sent, logs } = await sendingSniffer({ deliveryTimeoutMs: 30 });
+  sniffer.observe(poll);
+  const first = await sniffer.send(SEND);
+  assert.equal(sent.length, 1);
+  assert.equal(first.attempt, 1);
+  assert.equal(first.label, SEND.label);
+  assert.match(sniffer.observe(relayOf(first)), /relayed by 0x5678 to 0x1234/);
+  await sleep(100);
+  assert.equal(sent.length, 1);
+  assert.deepEqual(logs, []);
+});
+
+test('a write response settles a send, even one rejecting the write', async () => {
+  for (const status of [0x00, 0x88]) {
+    const { sniffer, sent } = await sendingSniffer({ deliveryTimeoutMs: 30 });
+    await sniffer.send(SEND);
+    sniffer.observe(toUs('ZCL_CMD_WRITE_ATTR_RSP', { zbee_aps: { zbee_zcl: { cmd: { tsn: 0x42, id: Buffer.from([0x04]) }, status: Buffer.from([status]) } } }));
+    await sleep(100);
+    assert.equal(sent.length, 1, `resent after write status ${status}`);
+  }
+});
+
+test('an indirect transaction expiry resends with a new NWK frame counter, the same APS counter and ZCL payload, via the current parent', async () => {
+  const { file, sniffer, sent, logs } = await sendingSniffer();
+  sniffer.observe(poll);
+  const first = await sniffer.send(SEND);
+  const newParent = Buffer.from([0xbc, 0x9a]);
+  sniffer.observe({ ...poll, packet: { ...poll.packet, dst16: newParent } }); // the device moved to another parent meanwhile
+
+  assert.match(sniffer.observe(nwkStatus(0x06)), /NWK frame counter 7266: captured NWK_CMD_NWK_STATUS .*network status 0x06 \(indirect transaction expiry\) for 0x1234/);
+  await until(() => sent.length === 2, 'the resend');
+  const second = sent[1];
+  assert.equal(second.attempt, 2);
+  assert.equal(second.attempts, 3);
+  assert.equal(second.nwkCounter, first.nwkCounter + 1);
+  assert.equal(second.apsCounter, first.apsCounter);
+  assert.equal(second.nextHop.toString('hex'), 'bc9a');
+  assert.deepEqual(logs, ['Active sniffing: resending 0x0201/0x0012 for the test device (attempt 2 of 3) after network status 0x06 (indirect transaction expiry)']);
+
+  pk(TEST_KEY);
+  const [a, b] = [first, second].map(info => parse(info.frame, 'wpan'));
+  assert.equal(b.zbee_nwk.sec.counter, a.zbee_nwk.sec.counter + 1);
+  assert.equal(b.zbee_nwk.zbee_aps.counter, a.zbee_nwk.zbee_aps.counter);
+  assert.equal(b.zbee_nwk.zbee_aps.zbee_zcl.cmd.tsn, a.zbee_nwk.zbee_aps.zbee_zcl.cmd.tsn);
+  assert.notEqual(b.seq_no, a.seq_no);
+  assert.notEqual(b.zbee_nwk.seqno, a.zbee_nwk.seqno);
+
+  // both NWK frame counters are persisted, the APS counter only advanced once
+  const backup = parseTokenBackup(await readFile(file, 'utf8'));
+  assert.equal(backup.tokens.find(token => token.nvm3Key === NONCE).data.readUInt32LE(0), 7268);
+  assert.equal(backup.tokens.find(token => token.nvm3Key === APS).data.readUInt32LE(0), 4);
+  sniffer.observe(relayOf(second)); // settle
+});
+
+test('no indirect capacity resends as well, and the same status frame retransmitted triggers only one resend', async () => {
+  const { sniffer, sent } = await sendingSniffer();
+  const first = await sniffer.send(SEND);
+  sniffer.observe(nwkStatus(0x05, 40));
+  sniffer.observe(nwkStatus(0x05, 40)); // the coordinator retransmitting it to us
+  await until(() => sent.length === 2, 'the resend');
+  await sleep(50);
+  assert.equal(sent.length, 2);
+  sniffer.observe(relayOf(sent[1]));
+  assert.equal(first.attempt, 1);
+});
+
+test('without a relay or reply a send is resent after the delivery timeout, and given up after the last attempt', async () => {
+  const { file, sniffer, sent, logs } = await sendingSniffer({ deliveryTimeoutMs: 30 });
+  await sniffer.send(SEND);
+  await until(() => logs.some(line => line.includes('giving up')), 'giving up');
+  await sleep(100);
+  assert.equal(sent.length, 3);
+  assert.deepEqual(sent.map(info => info.nwkCounter), [7266, 7267, 7268]);
+  assert.equal(new Set(sent.map(info => info.apsCounter)).size, 1);
+  assert.deepEqual(logs, [
+    'Active sniffing: resending 0x0201/0x0012 for the test device (attempt 2 of 3) after no relay or reply within 0.03 s',
+    'Active sniffing: resending 0x0201/0x0012 for the test device (attempt 3 of 3) after no relay or reply within 0.03 s',
+    'Active sniffing: giving up on 0x0201/0x0012 for the test device after 3 attempts (no relay or reply within 0.03 s)'
+  ]);
+  const backup = parseTokenBackup(await readFile(file, 'utf8'));
+  assert.equal(backup.tokens.find(token => token.nvm3Key === NONCE).data.readUInt32LE(0), 7269);
+});
+
+test('a newer write of the same attribute supersedes a pending one, so an older value is never resent over it', async () => {
+  const { sniffer, sent, logs } = await sendingSniffer({ deliveryTimeoutMs: 40 });
+  const older = await sniffer.send({ ...SEND, label: '21.0' });
+  const newer = await sniffer.send({ ...SEND, payload: '104302120029d007', label: '20.0' }); // next ZCL sequence number
+  assert.equal(logs[0], 'Active sniffing: no longer resending 21.0: superseded by a newer write');
+  sniffer.observe(nwkStatus(0x06)); // expiry reported for the device: only the newer write is resent
+  await until(() => logs.some(line => line.includes('giving up')), 'giving up');
+  await sleep(100);
+  assert.deepEqual(sent.map(info => info.label), ['21.0', '20.0', '20.0', '20.0']);
+  assert.ok(sent.slice(1).every(info => info.apsCounter === newer.apsCounter && info.apsCounter !== older.apsCounter));
+
+  // a write of another attribute of the same device is independent
+  const { sniffer: other, logs: otherLogs } = await sendingSniffer();
+  await other.send(SEND);
+  await other.send({ ...SEND, cluster: 0x0204, payload: '1044020100' + '3001', label: 'child lock' });
+  assert.deepEqual(otherLogs, []);
+});
+
+test('a newer write arriving while the older one still persists its counters supersedes it as well', async () => {
+  const { sniffer, sent, logs } = await sendingSniffer({ deliveryTimeoutMs: 40 });
+  const [older, newer] = await Promise.all([ // the second send starts before the first frame is built
+    sniffer.send({ ...SEND, label: '21.0' }),
+    sniffer.send({ ...SEND, payload: '104302120029d007', label: '20.0' })
+  ]);
+  assert.equal(logs[0], 'Active sniffing: no longer resending 21.0: superseded by a newer write');
+  sniffer.observe(nwkStatus(0x06));
+  await until(() => logs.some(line => line.includes('giving up')), 'giving up');
+  await sleep(100);
+  assert.deepEqual(sent.map(info => info.label), ['21.0', '20.0', '20.0', '20.0']);
+  assert.ok(sent.slice(1).every(info => info.apsCounter === newer.apsCounter && info.apsCounter !== older.apsCounter));
+});
+
+test('a rejected frame counter or key is never worked around by resending', async () => {
+  for (const code of [0x11, 0x12]) {
+    const { sniffer, sent, logs } = await sendingSniffer({ deliveryTimeoutMs: 30 });
+    await sniffer.send(SEND);
+    assert.doesNotMatch(sniffer.observe(nwkStatus(code)), /not resending/); // the trace only reports the status
+    assert.match(logs.join('\n'), /not resending 0x0201\/0x0012 for the test device: network status 0x1[12] \(bad (frame counter|key sequence number)\) from 0x5678, so the network does not accept this adapter's frame counter or key/);
+    await sleep(100);
+    assert.equal(sent.length, 1);
+  }
+});
+
+test('build() never transmits or resends, and send() requires a transmit function', async () => {
+  const { sniffer } = await freshSniffer();
+  await sniffer.build({ addr: CHILD_ADDR, payload: SETPOINT_ZCL, cluster: 0x0201 });
+  assert.doesNotMatch(sniffer.observe(nwkStatus(0x06)), /not resending/);
+  await sleep(20); // no resend can run without a transmit function
+  await assert.rejects(sniffer.send(SEND), /requires a transmit function/);
+});
+
+test('observe reports a route discovery for this adapter once', async () => {
+  const { sniffer } = await freshSniffer();
+  await sniffer.build({ addr: CHILD_ADDR, payload: SETPOINT_ZCL, cluster: 0x0201 });
+  const rreq = macSrc => ({
+    type: 'NWK_CMD_ROUTE_REQ',
+    packet: { seq_no: 1, src16: macSrc, dst16: Buffer.from([0xff, 0xff]), zbee_nwk: {
+      src: Buffer.from([0x00, 0x00]), dst: Buffer.from([0xfc, 0xff]), seqno: 50, cmd: { id: Buffer.from([0x01]), route: { id: 7, dest: US } }
+    } }
+  });
+  assert.equal(sniffer.observe(rreq(Buffer.from([0x00, 0x00]))),
+    'Active sniffing: captured a route discovery for this adapter 0xbbaa started by 0x0000 (this adapter cannot answer it while sniffing)');
+  assert.equal(sniffer.observe(rreq(PARENT)), undefined); // rebroadcast by a router
+});
+
 test('concurrent builds never share a frame counter or sequence number', async () => {
   const { sniffer } = await freshSniffer({ nonce: 0 }); // zero-initialized counter (offline fixture only)
   const built = await Promise.all([1, 2, 3].map(() => sniffer.build({ addr: CHILD_ADDR, payload: SETPOINT_ZCL, cluster: 0x0201 })));

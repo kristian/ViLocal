@@ -145,16 +145,34 @@ const ZCL_STATUS = { 0x00: 'SUCCESS', 0x01: 'FAILURE', 0x7e: 'NOT_AUTHORIZED', 0
   0x86: 'UNSUPPORTED_ATTRIBUTE', 0x87: 'INVALID_VALUE', 0x88: 'READ_ONLY', 0x89: 'INSUFFICIENT_SPACE', 0x8d: 'INVALID_DATA_TYPE' };
 const formatStatus = (code, names) => `0x${code.toString(16).padStart(2, '0')} (${names[code] ?? 'unknown'})`;
 
+const DELIVERY_TIMEOUT_MS = 12_000; // longer than a parent holds a frame for its sleepy child (≈ 7.7 s), plus a poll
+const RESENDS = 2;
+// Network Status codes after which a parent could not deliver yet, but a resent frame can get through
+const RESEND_ON_STATUS = new Set([0x05, 0x06]); // no indirect capacity, indirect transaction expiry
+// Network Status codes rejecting this adapter's security state, never worked around by resending
+const REJECTED_STATUS = new Set([0x11, 0x12]); // bad frame counter, bad key sequence number
+
 /**
  * Create a writer that turns ZCL payloads into on-air frame bytes for the
  * sniffing adapter, keeping all key, counter and addressing state in ViLocal.
  *
  * The outgoing NWK frame counter (and APS counter) are seeded from the token
  * backup and advanced + persisted back into the same backup file before every
- * send, so a restart (or re-importing the backup into the router with ember-zli)
+ * frame, so a restart (or re-importing the backup into the router with ember-zli)
  * never reuses a counter.
+ *
+ * `send()` hands each frame to `transmit(frame, info)` and follows its delivery
+ * in the capture, because a single raw transmit has no stack retries: a frame
+ * the next hop reports as undeliverable (Network Status "indirect transaction
+ * expiry" / "no indirect capacity"), or that shows neither a relay nor a reply
+ * within `deliveryTimeoutMs`, is resent up to `resends` times. A resend is a new
+ * frame (new NWK frame counter, MAC / NWK sequence numbers and current next hop)
+ * carrying the same APS counter and ZCL payload, so the device's APS duplicate
+ * rejection drops it should an earlier copy have arrived after all; the
+ * supported writes set absolute values, so even a late duplicate is harmless.
  */
-export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, networkKey }) {
+export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, networkKey, transmit,
+  log = { info: console.error, warn: console.warn }, resends = RESENDS, deliveryTimeoutMs = DELIVERY_TIMEOUT_MS }) {
   if (!tokenFile) {
     throw new Error('active sniffing requires a "token_file" (the adapter\'s NVM3 token backup).');
   }
@@ -203,8 +221,9 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
   // does). Parents are learned from the MAC Data Requests (polls) in the capture:
   // on-wire child short address (hex) -> { parent: on-wire short address, at: time of the poll }.
   const parents = new Map();
-  let submitted = []; // recently built frames, traced through the capture
-  const reported = new Map(); // frames addressed to us already reported (retransmissions keep NWK source + sequence number)
+  let submitted = []; // recently built frames (one per attempt of a command), traced through the capture
+  const pending = new Set(); // tracked commands not yet settled, including ones still reserving their first frame
+  const reported = new Map(); // frames already reported (retransmissions keep NWK source + sequence number)
 
   async function persist() {
     nonceToken.writeUInt32LE(nwkCounter >>> 0, 0);
@@ -214,39 +233,127 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
     await rename(temp, stateFile);
   }
 
+  // A command is one ZCL payload for one device; every attempt to deliver it is a separate frame.
+  // `addr` is the destination short address buffer as held by ViLocal's address
+  // table (findDeviceAddr), i.e. the reverse of the on-wire order.
+  function createCommand({ addr, payload, cluster, profile = PROFILE_HA, endpoint = 1, label }, tracked) {
+    const dst16 = Buffer.from(addr).reverse();
+    const zcl = zclFromPayload(payload);
+    // commands writing the same attributes of the same device endpoint supersede each other
+    const target = [dst16.toString('hex'), cluster, endpoint, ...(zcl.attrs ?? []).map(attr => attr.id?.toString('hex'))].join('/');
+    return {
+      dst16, zcl, zclSeqNo: zcl.cmd?.tsn, cluster, profile, endpoint, tracked, target, attempts: 0,
+      label: label ?? `ZCL payload for ${formatShortAddr(dst16)}`
+    };
+  }
+
+  // Build the next attempt of a command. Reserve a new NWK frame counter (and MAC /
+  // NWK sequence numbers) and persist the advanced counters before the frame is
+  // ever emitted, so an interrupted send can only skip a counter, never reuse one.
+  async function buildAttempt(command, now) {
+    const poll = parents.get(command.dst16.toString('hex'));
+    const nextHop = poll?.parent ?? command.dst16; // routers and rx-on devices are addressed directly
+    const useNwk = nwkCounter;
+    nwkCounter = (nwkCounter + 1) >>> 0;
+    if (command.apsCounter === undefined) { // all attempts of a command share its APS counter
+      command.apsCounter = apsCounter & 0xff;
+      apsCounter = (apsCounter + 1) >>> 0;
+    }
+    const useMacSeqNo = macSeqNo = (macSeqNo + 1) & 0xff;
+    const useNwkSeqNo = nwkSeqNo = (nwkSeqNo + 1) & 0xff;
+    const attempt = ++command.attempts;
+    const reserved = writes.then(persist);
+    writes = reserved.catch(() => {});
+    await reserved;
+    const frame = buildFrame({
+      identity, dst16: command.dst16, nextHop, zcl: command.zcl, cluster: command.cluster, profile: command.profile, networkKey: key,
+      nwkCounter: useNwk, apsCounter: command.apsCounter, macSeqNo: useMacSeqNo, nwkSeqNo: useNwkSeqNo, destinationEndpoint: command.endpoint
+    });
+    submitted = submitted.filter(sent => now - sent.at < TRACE_MS);
+    submitted.push({ command, nwkCounter: useNwk, macSeqNo: useMacSeqNo, nwkSeqNo: useNwkSeqNo, nextHop, at: now });
+    return {
+      frame, label: command.label, attempt, attempts: resends + 1,
+      nwkCounter: useNwk, apsCounter: command.apsCounter, macSeqNo: useMacSeqNo, nwkSeqNo: useNwkSeqNo,
+      dst16: command.dst16, nextHop, viaParent: poll !== undefined, lastPollMs: poll && now - poll.at
+    };
+  }
+
+  function settle(command) {
+    command.settled = true;
+    pending.delete(command);
+    clearTimeout(command.timer);
+  }
+
+  async function attempt(command) {
+    clearTimeout(command.timer);
+    let info;
+    try {
+      info = await buildAttempt(command, Date.now());
+    } catch (error) { // the counters could not be persisted: nothing was sent, and nothing will be resent
+      settle(command);
+      throw error;
+    }
+    if (!command.settled) { // a newer write may have superseded it while its counters were persisted
+      command.timer = setTimeout(() => resend(command, `no relay or reply within ${deliveryTimeoutMs / 1000} s`), deliveryTimeoutMs);
+      command.timer.unref?.();
+    }
+    transmit(info.frame, info);
+    return info;
+  }
+
+  function resend(command, reason) {
+    if (command.settled) {
+      return;
+    }
+    if (command.attempts > resends) {
+      settle(command);
+      log.warn(`Active sniffing: giving up on ${command.label} after ${command.attempts} attempts (${reason})`);
+      return;
+    }
+    log.info(`Active sniffing: resending ${command.label} (attempt ${command.attempts + 1} of ${resends + 1}) after ${reason}`);
+    attempt(command).catch(error => log.warn(`Active sniffing: could not resend ${command.label}: ${error.message}`));
+  }
+
+  // report a captured frame once, however often it is retransmitted or relayed
+  function firstReport(key, now) {
+    for (const [reportedKey, at] of reported) {
+      now - at >= TRACE_MS && reported.delete(reportedKey);
+    }
+    if (reported.has(key)) {
+      return false;
+    }
+    reported.set(key, now);
+    return true;
+  }
+
   return {
     identity,
-    // Build one frame for a ZCL payload. `addr` is the destination short address
-    // buffer as held by ViLocal's address table (findDeviceAddr), i.e. the
-    // reverse of the on-wire order.
-    async build({ addr, payload, cluster, profile = PROFILE_HA, endpoint = 1 }, now = Date.now()) {
-      const dst16 = Buffer.from(addr).reverse();
-      const poll = parents.get(dst16.toString('hex'));
-      const nextHop = poll?.parent ?? dst16; // routers and rx-on devices are addressed directly
-      const zcl = zclFromPayload(payload);
-      // Reserve the counters and persist the advanced state before the frame is
-      // ever emitted, so an interrupted send can only skip a counter, never reuse one.
-      const useNwk = nwkCounter;
-      const useAps = apsCounter & 0xff;
-      nwkCounter = (nwkCounter + 1) >>> 0;
-      apsCounter = (apsCounter + 1) >>> 0;
-      const useMacSeqNo = macSeqNo = (macSeqNo + 1) & 0xff;
-      const useNwkSeqNo = nwkSeqNo = (nwkSeqNo + 1) & 0xff;
-      const reserved = writes.then(persist);
-      writes = reserved.catch(() => {});
-      await reserved;
-      const frame = buildFrame({
-        identity, dst16, nextHop, zcl, cluster, profile, networkKey: key,
-        nwkCounter: useNwk, apsCounter: useAps, macSeqNo: useMacSeqNo, nwkSeqNo: useNwkSeqNo, destinationEndpoint: endpoint
-      });
-      submitted = submitted.filter(sent => now - sent.at < TRACE_MS);
-      submitted.push({
-        nwkCounter: useNwk, apsCounter: useAps, zclSeqNo: zcl.cmd?.tsn, macSeqNo: useMacSeqNo, nwkSeqNo: useNwkSeqNo, nextHop, dst16, at: now
-      });
-      return {
-        frame, nwkCounter: useNwk, apsCounter: useAps, macSeqNo: useMacSeqNo, nwkSeqNo: useNwkSeqNo,
-        dst16, nextHop, viaParent: poll !== undefined, lastPollMs: poll && now - poll.at
-      };
+    // Build one frame for a ZCL payload, without transmitting it or following its delivery.
+    async build(command, now = Date.now()) {
+      return buildAttempt(createCommand(command, false), now);
+    },
+
+    // Build one frame for a ZCL payload, hand it to `transmit` and follow its
+    // delivery, resending as described above. Resolves with the first attempt.
+    // A newer write of the same attributes supersedes a pending one, so a resend
+    // can never overwrite a newer value with an older one. No counter orders
+    // writes: a resend needs a new NWK frame counter (NWK security is checked hop
+    // by hop, and the next hop may already have accepted the old one before the
+    // frame expired), APS duplicate rejection only drops a recently received
+    // identical APS counter, and the ZCL sequence number only matches responses.
+    async send(command) {
+      if (typeof transmit !== 'function') {
+        throw new Error('active sniffing requires a transmit function to send frames.');
+      }
+      const newer = createCommand(command, true);
+      for (const older of pending) {
+        if (older.target === newer.target) {
+          settle(older);
+          log.info(`Active sniffing: no longer resending ${older.label}: superseded by a newer write`);
+        }
+      }
+      pending.add(newer);
+      return attempt(newer);
     },
 
     // Inspect one captured packet (a zbtk cap filter context). Learns the parents
@@ -260,7 +367,10 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
     //   sequence number (the next hop accepted its network security),
     // - any frame addressed to this adapter, decoding a Network Status code, a
     //   Write Attributes Response status and an APS ACK's counter. Retransmissions
-    //   of the same frame (same NWK source and sequence number) are reported once.
+    //   of the same frame (same NWK source and sequence number) are reported once,
+    // - a route discovery for this adapter (it cannot answer while sniffing).
+    // A relay or a reply settles the command of a sent frame; a Network Status
+    // the next hop sends for its destination may trigger a resend (see above).
     observe({ packet, type }, now = Date.now()) {
       const wpan = packet?.wpan ?? packet;
       if (!wpan) {
@@ -275,10 +385,10 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
         parents.set(wpan.src16.toString('hex'), { parent: Buffer.from(wpan.dst16), at: now });
         // only a poll after the next hop acknowledged the frame can collect it, and
         // a parent hands queued frames to its child oldest first
-        const sent = submitted.find(sent => sent.acked && !sent.polled && !sent.relayed && wpan.src16.equals(sent.dst16));
+        const sent = submitted.find(sent => sent.acked && !sent.polled && !sent.relayed && wpan.src16.equals(sent.command.dst16));
         if (sent) {
           sent.polled = true;
-          return `${label(sent)}: ${formatShortAddr(sent.dst16)} polled ${formatShortAddr(wpan.dst16)} ${((now - sent.at) / 1000).toFixed(1)} s after it was built`;
+          return `${label(sent)}: ${formatShortAddr(sent.command.dst16)} polled ${formatShortAddr(wpan.dst16)} ${((now - sent.at) / 1000).toFixed(1)} s after it was built`;
         }
         return undefined;
       }
@@ -299,34 +409,44 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
       if (!Buffer.isBuffer(nwk?.src) || !Buffer.isBuffer(nwk?.dst)) {
         return undefined;
       }
+      const aps = nwk.zbee_aps, zcl = aps?.zbee_zcl, cmd = nwk.cmd;
       if (nwk.src.equals(identity.src16) && Buffer.isBuffer(wpan.src16) && !wpan.src16.equals(identity.src16)) {
-        const sent = submitted.find(sent => !sent.relayed && sent.nwkSeqNo === nwk.seqno && nwk.dst.equals(sent.dst16));
+        const sent = submitted.find(sent => !sent.relayed && sent.nwkSeqNo === nwk.seqno && nwk.dst.equals(sent.command.dst16));
         if (sent) {
           sent.relayed = true;
+          settle(sent.command);
           return `${label(sent)}: relayed by ${formatShortAddr(wpan.src16)} to ${formatShortAddr(wpan.dst16 ?? [])} (the next hop accepted its network security)`;
         }
-      } else if (nwk.dst.equals(identity.src16)) {
-        for (const [key, at] of reported) {
-          now - at >= TRACE_MS && reported.delete(key);
+      } else if (cmd?.id?.[0] === 0x01 && Buffer.isBuffer(cmd.route?.dest) && cmd.route.dest.equals(identity.src16)) { // Route Request
+        if (firstReport(`${type}/${nwk.src.toString('hex')}/${cmd.route.id}`, now)) {
+          return `Active sniffing: captured a route discovery for this adapter ${formatShortAddr(identity.src16)} started by ${formatShortAddr(nwk.src)} (this adapter cannot answer it while sniffing)`;
         }
-        const key = `${type}/${nwk.src.toString('hex')}/${nwk.seqno}`;
-        if (reported.has(key)) {
+      } else if (nwk.dst.equals(identity.src16)) {
+        if (!firstReport(`${type}/${nwk.src.toString('hex')}/${nwk.seqno}`, now)) {
           return undefined; // a retransmission or relay of a frame already reported
         }
-        reported.set(key, now);
 
-        const aps = nwk.zbee_aps, zcl = aps?.zbee_zcl, cmd = nwk.cmd;
         let sent, detail = '';
         if (cmd?.id?.[0] === 0x03 && Buffer.isBuffer(cmd.status)) { // Network Status
-          const dest = cmd.route?.dest;
-          sent = Buffer.isBuffer(dest) ? submitted.findLast(sent => dest.equals(sent.dst16)) : undefined;
-          detail = `: network status ${formatStatus(cmd.status[0], NWK_STATUS)}${Buffer.isBuffer(dest) ? ` for ${formatShortAddr(dest)}` : ''}`;
+          const dest = cmd.route?.dest, code = cmd.status[0];
+          detail = `: network status ${formatStatus(code, NWK_STATUS)}${Buffer.isBuffer(dest) ? ` for ${formatShortAddr(dest)}` : ''}`;
+          const forDest = sent => Buffer.isBuffer(dest) && dest.equals(sent.command.dst16);
+          sent = submitted.findLast(sent => forDest(sent) && !sent.command.settled) ?? submitted.findLast(forDest);
+          const command = sent?.command;
+          if (command?.tracked && !command.settled && REJECTED_STATUS.has(code)) {
+            settle(command);
+            log.warn(`Active sniffing: not resending ${command.label}: network status ${formatStatus(code, NWK_STATUS)} from ${formatShortAddr(nwk.src)}, so the network does not accept this adapter's frame counter or key, which must not be worked around`);
+          } else if (command?.tracked && !command.settled && RESEND_ON_STATUS.has(code)) {
+            setImmediate(() => resend(command, `network status ${formatStatus(code, NWK_STATUS)}`)); // after this line is logged
+          }
         } else if (zcl?.cmd?.id?.[0] === 0x04 && Buffer.isBuffer(zcl.status)) { // Write Attributes Response
-          sent = submitted.findLast(sent => sent.zclSeqNo === zcl.cmd.tsn && nwk.src.equals(sent.dst16));
+          sent = submitted.findLast(sent => sent.command.zclSeqNo === zcl.cmd.tsn && nwk.src.equals(sent.command.dst16));
           detail = `: write status ${formatStatus(zcl.status[0], ZCL_STATUS)}, ZCL sequence number ${zcl.cmd.tsn}`;
+          sent && settle(sent.command); // delivered; a rejection is the device's final answer
         } else if (type === 'APS_ACK' && aps?.counter !== undefined) {
-          sent = submitted.findLast(sent => sent.apsCounter === aps.counter && nwk.src.equals(sent.dst16));
+          sent = submitted.findLast(sent => sent.command.apsCounter === aps.counter && nwk.src.equals(sent.command.dst16));
           detail = `: APS counter ${aps.counter}`;
+          sent && settle(sent.command);
         }
         return `${sent ? `${label(sent)}: c` : 'Active sniffing: c'}aptured ${type} from ${formatShortAddr(nwk.src)} addressed to this adapter ${formatShortAddr(identity.src16)}${detail} (MAC ${formatShortAddr(wpan.src16 ?? [])} -> ${formatShortAddr(wpan.dst16 ?? [])})`;
       }

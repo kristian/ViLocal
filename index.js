@@ -609,7 +609,22 @@ if (passThrough) {
     ? await createActiveSniffer({
       tokenFile: config.active_sniffing?.token_file,
       stateFile: config.active_sniffing?.token_state_file,
-      networkKey: config.network_key
+      networkKey: config.network_key,
+      log: logger,
+      // every frame, including resends, goes to ember-sniff; the command pipe stays a pure data channel: one hex frame per line
+      transmit: (frame, { label, attempt, attempts, nwkCounter, macSeqNo, nwkSeqNo, dst16, nextHop, viaParent, lastPollMs }) => {
+        const route = viaParent
+          ? `MAC next hop ${formatShortAddr(nextHop)} (polling parent of ${formatShortAddr(dst16)}, last poll ${(lastPollMs / 1000).toFixed(1)} s ago)`
+          : `MAC next hop ${formatShortAddr(nextHop)} (direct, no parent poll captured yet)`;
+        passThroughOutput.write(frame.toString('hex') + '\n', error => {
+          // diagnostics to stderr, once the frame is handed to the transport (not yet sent, nor confirmed by the device)
+          if (error) {
+            logger.warn(`Active sniffing: could not write ${label} to the transport: ${error.message}`);
+          } else {
+            logger.info(`Active sniffing: wrote ${label} to the transport (${attempt > 1 ? `attempt ${attempt} of ${attempts}, ` : ''}NWK frame counter ${nwkCounter}, ${frame.length} bytes, MAC seq ${macSeqNo}, NWK seq ${nwkSeqNo}, ${route})`);
+          }
+        });
+      }
     })
     : undefined;
 
@@ -680,23 +695,13 @@ if (passThrough) {
         }
         const { value, mfgCode } = resolved;
         const { payload } = attributeCommand('write', clusterId, attrId, await nextZclSeqNo(), value, { mfgCode });
-        const { frame, nwkCounter, macSeqNo, nwkSeqNo, dst16, nextHop, viaParent, lastPollMs } = await activeSniffer.build({
+        // builds, transmits and follows the frame's delivery, resending it if a parent could not deliver it
+        await activeSniffer.send({
           addr: message.addr,
           payload,
           cluster: clusterId,
-          endpoint: message.endpoint ?? 1
-        });
-        const route = viaParent
-          ? `MAC next hop ${formatShortAddr(nextHop)} (polling parent of ${formatShortAddr(dst16)}, last poll ${(lastPollMs / 1000).toFixed(1)} s ago)`
-          : `MAC next hop ${formatShortAddr(nextHop)} (direct, no parent poll captured yet)`;
-        // stdout / the command pipe stays a pure data channel: one hex frame per line
-        passThroughOutput.write(frame.toString('hex') + '\n', error => {
-          // diagnostics to stderr, once the frame is handed to the transport (not yet sent, nor confirmed by the device)
-          if (error) {
-            logger.warn(`Active sniffing: could not write ${message.cluster}/${message.attribute} for ${message.formattedEui} to the transport: ${error.message}`);
-          } else {
-            logger.info(`Active sniffing: wrote ${message.cluster}/${message.attribute} for ${message.formattedEui} to the transport (NWK frame counter ${nwkCounter}, ${frame.length} bytes, MAC seq ${macSeqNo}, NWK seq ${nwkSeqNo}, ${route})`);
-          }
+          endpoint: message.endpoint ?? 1,
+          label: `${message.cluster}/${message.attribute} for ${message.formattedEui}`
         });
       };
       break;
