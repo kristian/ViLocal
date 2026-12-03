@@ -6,6 +6,7 @@ import {
   NONCE_COUNTER_BLOCK, NVM3KEY_STACK_APS_FRAME_COUNTER, NVM3KEY_STACK_NODE_DATA, NVM3KEY_STACK_NONCE_COUNTER, NVM3KEY_STACK_RESTORED_EUI64,
   parseTokens, serializeTokens, tokenData
 } from 'ember-router/tokens';
+import { createRequestResponder } from 'ember-router/coordinator-requests';
 
 // The adapter's token backup (ember-router's `tokens` command, parsed with its
 // ember-router/tokens helpers) carries everything needed to send as the adapter:
@@ -43,6 +44,7 @@ const NWK_RADIUS = 30;
 const APS_FCF = Buffer.from([0x40]); // Data, unicast, ACK req, no APS security
 const APS_FC = { ext_header: false, ack_req: true, security: false, ack_format: false, delivery: 0, type: 0 };
 const APS_FCF_NO_ACK = Buffer.from([0x00]); // the same, without requesting an APS ACK
+const APS_FCF_ACK = Buffer.from([0x02]); // APS ACK, with endpoints, cluster and profile
 const SEC_SCF = Buffer.from([0x28]); // key id 1 (network key), extended nonce
 const SEC_CONTROL = { verified_fc: 0, ext_nonce: true, key_id: 1, sec_level: 0 };
 
@@ -52,14 +54,9 @@ function uint16le(value) {
   return buffer;
 }
 
-// Build a complete, NWK-secured IEEE 802.15.4 frame carrying a ZCL payload.
-// `zcl` is a parsed zbee_zcl object (from zbtk) — e.g. the output of parsing the
-// payload that attribute-commands.js already produces for the router path.
-// `dst16` is the NWK destination and `nextHop` the MAC destination (both
-// on-wire), e.g. the parent router of a sleepy end device. `apsAckRequest`
-// asks the device for an APS ACK (as the coordinator does).
-export function buildFrame({ identity, dst16, nextHop = dst16, zcl, cluster, profile, networkKey,
-  nwkCounter, apsCounter, keySeqno = 0, macSeqNo, nwkSeqNo, destinationEndpoint = 1, sourceEndpoint = 1, apsAckRequest = true }) {
+// The MAC and NWK headers of a NWK-secured frame from this adapter; `nwk` adds the
+// payload (zbee_aps or a NWK command) and may override NWK header fields.
+function secureFrame({ identity, dst16, nextHop = dst16, networkKey, nwkCounter, keySeqno = 0, macSeqNo, nwkSeqNo, nwk }) {
   const frame = {
     fcf: MAC_FCF, fc: { ...MAC_FC },
     seq_no: macSeqNo & 0xff,
@@ -78,18 +75,40 @@ export function buildFrame({ identity, dst16, nextHop = dst16, zcl, cluster, pro
         src64: identity.src64,
         key_seqno: keySeqno & 0xff
       },
+      ...nwk
+    }
+  };
+  return serialize(frame, 'wpan', { networkKey });
+}
+
+// Build a complete, NWK-secured IEEE 802.15.4 frame carrying a ZCL payload.
+// `zcl` is a parsed zbee_zcl object (from zbtk) — e.g. the output of parsing the
+// payload that attribute-commands.js already produces for the router path.
+// `dst16` is the NWK destination and `nextHop` the MAC destination (both
+// on-wire), e.g. the parent router of a sleepy end device. `apsAckRequest`
+// asks the device for an APS ACK (as the coordinator does). Instead of `zcl`,
+// a frame can carry a parsed zbee_zdp object (`zdp`), or be an APS ACK
+// (`apsAck`) of the APS counter `apsCounter`.
+export function buildFrame({ identity, dst16, nextHop = dst16, zcl, zdp, apsAck = false, cluster, profile, networkKey,
+  nwkCounter, apsCounter, keySeqno = 0, macSeqNo, nwkSeqNo, destinationEndpoint = 1, sourceEndpoint = 1, apsAckRequest = true }) {
+  const ackRequest = apsAckRequest && !apsAck;
+  return secureFrame({
+    identity, dst16, nextHop, networkKey, nwkCounter, keySeqno, macSeqNo, nwkSeqNo,
+    nwk: {
       zbee_aps: {
-        fcf: apsAckRequest ? APS_FCF : APS_FCF_NO_ACK, fc: { ...APS_FC, ack_req: apsAckRequest },
+        fcf: apsAck ? APS_FCF_ACK : ackRequest ? APS_FCF : APS_FCF_NO_ACK,
+        fc: { ...APS_FC, ack_req: ackRequest, type: apsAck ? 2 : 0 },
         dst: destinationEndpoint,
         cluster: uint16le(cluster),
         profile: uint16le(profile),
         src: sourceEndpoint,
         counter: apsCounter & 0xff,
-        zbee_zcl: zcl
-      }
+        ...(apsAck ? {} : zdp ? { zbee_zdp: zdp } : { zbee_zcl: zcl })
+      },
+      // ZCL bytes zbtk does not decode (e.g. the records of a failed Configure Reporting Response)
+      payload_tail: apsAck || zdp ? undefined : zcl?.payload_tail
     }
-  };
-  return serialize(frame, 'wpan', { networkKey });
+  });
 }
 
 // Turn the ZCL payload hex that attribute-commands.js produces into the parsed
@@ -124,6 +143,11 @@ const formatStatus = (code, names) => `0x${code.toString(16).padStart(2, '0')} (
 const DELIVERY_TIMEOUT_MS = 12_000; // longer than a parent holds a frame for its sleepy child (≈ 7.7 s), plus a poll
 const RESENDS = 2;
 const MAX_COUNTER = 0xffffffff;
+// the manufacturer code the adapter is paired with, as in the README's set-up (Ember Router's
+// -m UBISYS_TECHNOLOGIES_GMBH): manufacturer-specific requests with it are answered like Ember Router does
+const MANUFACTURER_CODE = 0x10f2;
+const ZDO_ROUTING_TABLE_REQUEST = 0x0032, ZDO_ROUTING_TABLE_RESPONSE = 0x8032;
+const MAX_ANSWERING = 8; // frames being answered at a time, as Ember Router queues its answers
 // Network Status codes after which a parent could not deliver yet, but a resent frame can get through
 const RESEND_ON_STATUS = new Set([0x05, 0x06]); // no indirect capacity, indirect transaction expiry
 // Network Status codes rejecting this adapter's security state, never worked around by resending
@@ -135,7 +159,7 @@ const REJECTED_STATUS = new Set([0x11, 0x12]); // bad frame counter, bad key seq
  *
  * The outgoing NWK frame counter continues from the token backup the way the
  * adapter's firmware does after a boot: at the start of the block after the
- * token's, which is persisted before the first frame uses it (see buildAttempt()), so
+ * token's, which is persisted before the first frame uses it (see reserve()), so
  * a restart (or restoring the backup to the router with
  * `ember-router tokens --restore`) never reuses a counter.
  *
@@ -161,6 +185,9 @@ const REJECTED_STATUS = new Set([0x11, 0x12]); // bad frame counter, bad key seq
  * by a Read Attributes of the same attributes once the capture shows it
  * delivered, as Vitoconnect does after each write. The read is a command of its
  * own, resent like a write; the captured response is published like any other.
+ *
+ * Like a router, the adapter answers what is addressed to it (see `answer()`
+ * in observe), as paired in the README's set-up (see MANUFACTURER_CODE).
  */
 export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, networkKey, transmit,
   log = { info: console.error, warn: console.warn }, resends = RESENDS, deliveryTimeoutMs = DELIVERY_TIMEOUT_MS, writeWithoutResponse = false, readAfterWrite = true }) {
@@ -232,6 +259,9 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
   let submitted = []; // recently built frames (one per attempt of a command), traced through the capture
   const pending = new Set(); // tracked commands not yet settled, including ones still reserving their first frame
   const reported = new Map(); // frames already reported (retransmissions keep NWK source + sequence number)
+  const answered = new Map(), answeredAps = new Map(); // frames (NWK source + sequence number) and APS frames already answered
+  const respondZcl = createRequestResponder(MANUFACTURER_CODE); // the ZCL answers of Ember Router's --answer-coordinator-requests
+  let answering = 0;
   const capturing = Promise.withResolvers(); // resolved by the first captured packet
 
   // The token file holds the block of the NWK frame counters in use, as the
@@ -263,22 +293,28 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
     };
   }
 
-  // Build the next attempt of a command. Reserve a new NWK frame counter (and MAC /
-  // NWK sequence numbers). The token file must hold the NWK frame counter's block
-  // before the frame is ever emitted, so an interrupted send can only skip a
-  // counter, never reuse one: if it does not yet, persist the block.
-  async function buildAttempt(command, now) {
+  // Reserve a new NWK frame counter and MAC / NWK sequence numbers (and an APS
+  // counter, unless the frame already has one) and hand them to `emit`, which
+  // builds and transmits the frame; returns what `emit` returns. The token file
+  // must hold the NWK frame counter's block before the frame is ever emitted, so an
+  // interrupted send can only skip a counter, never reuse one: if it does not yet,
+  // persist the block. `emit` runs as soon as the reservation resolves, so frames
+  // go out in the order of their counters: a neighbor drops a frame whose counter
+  // is not above one it has already received from this adapter.
+  async function reserve(withApsCounter, emit) {
     if (nwkCounter > MAX_COUNTER) {
       throw new Error('active sniffing has used up the outgoing NWK frame counter.');
     }
-    const poll = parents.get(command.dst16.toString('hex'));
-    const nextHop = poll?.parent ?? command.dst16; // routers and rx-on devices are addressed directly
-    const useNwk = nwkCounter++;
-    command.apsCounter ??= apsCounter = (apsCounter + 1) & 0xff; // all attempts of a command share its APS counter
-    const useMacSeqNo = macSeqNo = (macSeqNo + 1) & 0xff;
-    const useNwkSeqNo = nwkSeqNo = (nwkSeqNo + 1) & 0xff;
-    const attempt = ++command.attempts;
-    const block = Math.floor(useNwk / NONCE_COUNTER_BLOCK);
+    const counters = {
+      nwkCounter,
+      macSeqNo: macSeqNo = (macSeqNo + 1) & 0xff,
+      nwkSeqNo: nwkSeqNo = (nwkSeqNo + 1) & 0xff
+    };
+    nwkCounter++;
+    if (withApsCounter) {
+      counters.apsCounter = apsCounter = (apsCounter + 1) & 0xff;
+    }
+    const block = Math.floor(counters.nwkCounter / NONCE_COUNTER_BLOCK);
     if (block > reservedBlock) {
       reservedBlock = block;
       reservation = writes.then(() => persist(block));
@@ -289,18 +325,37 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
       });
     }
     await reservation;
-    const frame = buildFrame({
-      identity, dst16: command.dst16, nextHop, zcl: command.zcl, cluster: command.cluster, profile: command.profile, networkKey: key,
-      nwkCounter: useNwk, apsCounter: command.apsCounter, macSeqNo: useMacSeqNo, nwkSeqNo: useNwkSeqNo, destinationEndpoint: command.endpoint,
-      apsAckRequest: command.apsAckRequest
+    return emit(counters);
+  }
+
+  // Build the next attempt of a command and hand it to `emit` (see reserve()).
+  async function buildAttempt(command, now, emit = info => info) {
+    const poll = parents.get(command.dst16.toString('hex'));
+    const nextHop = poll?.parent ?? command.dst16; // routers and rx-on devices are addressed directly
+    const attempt = ++command.attempts;
+    return reserve(command.apsCounter === undefined, counters => {
+      command.apsCounter ??= counters.apsCounter; // all attempts of a command share its APS counter
+      const { nwkCounter: useNwk, macSeqNo: useMacSeqNo, nwkSeqNo: useNwkSeqNo } = counters;
+      const frame = buildFrame({
+        identity, dst16: command.dst16, nextHop, zcl: command.zcl, cluster: command.cluster, profile: command.profile, networkKey: key,
+        nwkCounter: useNwk, apsCounter: command.apsCounter, macSeqNo: useMacSeqNo, nwkSeqNo: useNwkSeqNo, destinationEndpoint: command.endpoint,
+        apsAckRequest: command.apsAckRequest
+      });
+      submitted = submitted.filter(sent => now - sent.at < TRACE_MS);
+      submitted.push({ command, nwkCounter: useNwk, macSeqNo: useMacSeqNo, nwkSeqNo: useNwkSeqNo, nextHop, at: now });
+      return emit({
+        frame, label: command.label, attempt, attempts: resends + 1,
+        nwkCounter: useNwk, apsCounter: command.apsCounter, macSeqNo: useMacSeqNo, nwkSeqNo: useNwkSeqNo,
+        dst16: command.dst16, nextHop, viaParent: poll !== undefined, lastPollMs: poll && now - poll.at
+      });
     });
-    submitted = submitted.filter(sent => now - sent.at < TRACE_MS);
-    submitted.push({ command, nwkCounter: useNwk, macSeqNo: useMacSeqNo, nwkSeqNo: useNwkSeqNo, nextHop, at: now });
-    return {
-      frame, label: command.label, attempt, attempts: resends + 1,
-      nwkCounter: useNwk, apsCounter: command.apsCounter, macSeqNo: useMacSeqNo, nwkSeqNo: useNwkSeqNo,
-      dst16: command.dst16, nextHop, viaParent: poll !== undefined, lastPollMs: poll && now - poll.at
-    };
+  }
+
+  // Send a frame the adapter sends on its own as a router (an answer, a Link
+  // Status): once, without following its delivery. `frameOf(counters)` builds it.
+  async function sendRoutine({ label, route, dst16, nextHop, withApsCounter = false }, frameOf) {
+    await reserve(withApsCounter, counters =>
+      transmit(frameOf(counters), { label, routine: true, attempt: 1, attempts: 1, ...counters, dst16, nextHop, route }));
   }
 
   // `delivered`: the capture showed the command arriving (else it was superseded, given up or refused)
@@ -313,19 +368,19 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
 
   async function attempt(command) {
     clearTimeout(command.timer);
-    let info;
     try {
-      info = await buildAttempt(command, Date.now());
+      return await buildAttempt(command, Date.now(), info => {
+        if (!command.settled) { // a newer write may have superseded it while its counters were persisted
+          command.timer = setTimeout(() => resend(command, `no relay or reply within ${deliveryTimeoutMs / 1000} s`), deliveryTimeoutMs);
+          command.timer.unref?.();
+        }
+        transmit(info.frame, info);
+        return info;
+      });
     } catch (error) { // the counters could not be persisted: nothing was sent, and nothing will be resent
       settle(command);
       throw error;
     }
-    if (!command.settled) { // a newer write may have superseded it while its counters were persisted
-      command.timer = setTimeout(() => resend(command, `no relay or reply within ${deliveryTimeoutMs / 1000} s`), deliveryTimeoutMs);
-      command.timer.unref?.();
-    }
-    transmit(info.frame, info);
-    return info;
   }
 
   function resend(command, reason) {
@@ -374,16 +429,87 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
     return first;
   }
 
-  // report a captured frame once, however often it is retransmitted or relayed
-  function firstReport(key, now) {
-    for (const [reportedKey, at] of reported) {
-      now - at >= TRACE_MS && reported.delete(reportedKey);
+  // whether a key is new within the trace window, e.g. a captured frame however often it is retransmitted or relayed
+  function firstSeen(seen, key, now) {
+    for (const [seenKey, at] of seen) {
+      now - at >= TRACE_MS && seen.delete(seenKey);
     }
-    if (reported.has(key)) {
+    if (seen.has(key)) {
       return false;
     }
-    reported.set(key, now);
+    seen.set(key, now);
     return true;
+  }
+  // report a captured frame once, however often it is retransmitted or relayed
+  const firstReport = (key, now) => firstSeen(reported, key, now);
+
+  // Answer a frame addressed to this adapter the way a router does: in router
+  // mode the adapter's firmware sends the APS ACK and answers ZDO requests, and
+  // Ember Router answers the coordinator's ZCL requests (the same answers are
+  // used here). Of the ZDO requests, the adapter answers the routing table
+  // request Vitoconnect checks its routers with, with an empty table: it routes
+  // nothing. Each frame is answered once, when the hop delivering it to this
+  // adapter sends it, and through that hop. A retried request only gets its APS
+  // ACK again, as a router's APS duplicate rejection drops the retry.
+  function answer(wpan, nwk, now) {
+    const aps = nwk.zbee_aps;
+    if (typeof transmit !== 'function' || !nwk.fc?.security || aps?.fc?.type !== 0 || aps.fc.security ||
+      !Buffer.isBuffer(wpan.src16) || !Buffer.isBuffer(wpan.dst16) || !wpan.dst16.equals(identity.src16) ||
+      answering >= MAX_ANSWERING || !firstSeen(answered, `${nwk.src.toString('hex')}/${nwk.seqno}`, now)) {
+      return;
+    }
+    const cluster = aps.cluster.readUInt16LE(0), profile = aps.profile.readUInt16LE(0);
+    const answers = [];
+    if (aps.fc.ack_req) {
+      answers.push({
+        label: `APS ACK of APS counter ${aps.counter}`,
+        frame: { apsAck: true, cluster, profile, destinationEndpoint: aps.src, sourceEndpoint: aps.dst, apsCounter: aps.counter }
+      });
+    }
+    if (firstSeen(answeredAps, `${nwk.src.toString('hex')}/${aps.counter}`, now)) {
+      try {
+        if (profile === 0x0000 && cluster === ZDO_ROUTING_TABLE_REQUEST && aps.zbee_zdp) {
+          answers.push({
+            label: 'routing table response',
+            frame: {
+              cluster: ZDO_ROUTING_TABLE_RESPONSE, profile, destinationEndpoint: 0, sourceEndpoint: 0, apsAckRequest: false,
+              // SUCCESS; no entries in total, from the requested start index
+              zdp: { seqno: aps.zbee_zdp.seqno, status: Buffer.from([0x00]), data: Buffer.from([0, aps.zbee_zdp.index ?? 0, 0]) }
+            }
+          });
+        } else if (aps.zbee_zcl) {
+          const response = respondZcl({
+            sender: nwk.src.readUInt16LE(0), profileId: profile, sourceEndpoint: aps.src, destinationEndpoint: aps.dst, clusterId: cluster,
+            payload: Buffer.concat([serialize(aps.zbee_zcl, 'zbee_zcl'), nwk.payload_tail ?? Buffer.alloc(0)])
+          });
+          response && answers.push({
+            label: `ZCL response to command 0x${aps.zbee_zcl.cmd.id.toString('hex')} on cluster ${formatShortAddr(aps.cluster)}`,
+            frame: {
+              cluster: response.clusterId, profile: response.profileId, destinationEndpoint: response.destinationEndpoint,
+              sourceEndpoint: response.sourceEndpoint, apsAckRequest: false, zcl: parse(response.payload, 'zbee_zcl')
+            }
+          });
+        }
+      } catch (error) {
+        log.warn(`Active sniffing: could not answer ${formatShortAddr(nwk.src)}: ${error.message}`);
+      }
+    }
+
+    if (!answers.length) {
+      return;
+    }
+    const dst16 = Buffer.from(nwk.src), nextHop = Buffer.from(wpan.src16);
+    const route = nextHop.equals(dst16)
+      ? `MAC next hop ${formatShortAddr(nextHop)} (direct, as the request came)`
+      : `MAC next hop ${formatShortAddr(nextHop)} (the hop the request came from)`;
+    answering++;
+    (async () => {
+      for (const { label, frame } of answers) { // in order: the APS ACK before the answer
+        await sendRoutine({ label: `${label} for ${formatShortAddr(dst16)}`, route, dst16, nextHop, withApsCounter: !frame.apsAck },
+          counters => buildFrame({ identity, dst16, nextHop, networkKey: key, ...counters, ...frame }));
+      }
+    })().catch(error => log.warn(`Active sniffing: could not answer ${formatShortAddr(dst16)}: ${error.message}`))
+      .finally(() => { answering--; });
   }
 
   return {
@@ -415,7 +541,8 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
     // - a route discovery for this adapter (it cannot answer while sniffing).
     // A relay or a reply settles the command of a sent frame, and so does a MAC
     // ACK for a frame sent straight to its destination; a Network Status the next
-    // hop sends for its destination may trigger a resend (see above).
+    // hop sends for its destination may trigger a resend (see above). Frames
+    // addressed to this adapter are answered like a router would (see answer()).
     observe({ packet, type }, now = Date.now()) {
       capturing.resolve();
       const wpan = packet?.wpan ?? packet;
@@ -438,6 +565,10 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
         }
         return undefined;
       }
+      const nwk = wpan.zbee_nwk;
+      if (Buffer.isBuffer(nwk?.src) && Buffer.isBuffer(nwk?.dst) && nwk.dst.equals(identity.src16)) {
+        answer(wpan, nwk, now); // like a router, whether or not this adapter sent anything
+      }
       if (!submitted.length) {
         return undefined;
       }
@@ -456,7 +587,6 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
         return undefined;
       }
 
-      const nwk = wpan.zbee_nwk;
       if (!Buffer.isBuffer(nwk?.src) || !Buffer.isBuffer(nwk?.dst)) {
         return undefined;
       }

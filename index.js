@@ -613,9 +613,10 @@ if (passThrough) {
       log: logger,
       writeWithoutResponse: config.active_sniffing?.write_without_response ?? false,
       readAfterWrite: config.active_sniffing?.read_after_write ?? true,
-      // every frame, including resends, goes to ember-sniff; the command pipe stays a pure data channel: one hex frame per line
-      transmit: (frame, { label, attempt, attempts, nwkCounter, macSeqNo, nwkSeqNo, dst16, nextHop, viaParent, lastPollMs }) => {
-        const route = viaParent
+      // every frame, including resends, goes to ember-sniff; the command pipe stays a pure data channel: one hex frame per line.
+      // routine frames, such as answers to requests, are logged at verbose
+      transmit: (frame, { label, attempt, attempts, nwkCounter, macSeqNo, nwkSeqNo, dst16, nextHop, viaParent, lastPollMs, route, routine }) => {
+        route ??= viaParent
           ? `MAC next hop ${formatShortAddr(nextHop)} (polling parent of ${formatShortAddr(dst16)}, last poll ${(lastPollMs / 1000).toFixed(1)} s ago)`
           : `MAC next hop ${formatShortAddr(nextHop)} (direct: no poll from ${formatShortAddr(dst16)} seen)`;
         passThroughOutput.write(frame.toString('hex') + '\n', error => {
@@ -623,7 +624,7 @@ if (passThrough) {
           if (error) {
             logger.warn(`Active sniffing: could not write ${label} to the transport: ${error.message}`);
           } else {
-            logger.info(`Active sniffing: wrote ${label} to the transport (${attempt > 1 ? `attempt ${attempt} of ${attempts}, ` : ''}NWK frame counter ${nwkCounter}, ${frame.length} bytes, MAC seq ${macSeqNo}, NWK seq ${nwkSeqNo}, ${route})`);
+            logger[routine ? 'verbose' : 'info'](`Active sniffing: wrote ${label} to the transport (${attempt > 1 ? `attempt ${attempt} of ${attempts}, ` : ''}NWK frame counter ${nwkCounter}, ${frame.length} bytes, MAC seq ${macSeqNo}, NWK seq ${nwkSeqNo}, ${route})`);
           }
         });
       }
@@ -667,6 +668,7 @@ if (passThrough) {
       passThroughOutput.on('error', error => logger.warn(`Active sniffing: transport ${passThroughOutput === stdout ? 'stdout' : config.pass_through_commands} failed: ${error.message}`));
       activeSniffer.writeWithoutResponse && logger.info('Active sniffing: writing with Write Attributes No Response and no APS ACK request; a captured relay is the only delivery evidence');
       activeSniffer.readAfterWrite && logger.info('Active sniffing: reading each written attribute back once the write is delivered, as Vitoconnect does');
+      logger.info('Active sniffing: answering what is sent to this adapter as a router');
       // builds, transmits and follows the frame's delivery, resending it if a parent could not deliver it
       sendZcl = ({ addr, endpoint, clusterId, payload, label, readBack }) =>
         activeSniffer.send({ addr, payload, cluster: clusterId, endpoint, label, readBack });

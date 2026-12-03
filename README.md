@@ -476,7 +476,7 @@ Active sniffing lets **one** adapter capture and send at the same time, without 
 
 ViLocal sends as the adapter itself, using the router identity stored in the adapter's **token backup**; it never poses as Vitoconnect or any other device. This needs Ember Router 2.7.2 or later (for the `tokens` command) and `ember-sniff` 1.6 or later.
 
-The adapter must already be a joined router on the ViCare network — pair it exactly as in [Set Up Ember Router](#set-up-ember-router) above. Then, with the adapter idle (not being sniffed or driven), back up its tokens:
+The adapter must already be a joined router on the ViCare network — pair it exactly as in [Set Up Ember Router](#set-up-ember-router) above, including `-m UBISYS_TECHNOLOGIES_GMBH`: ViLocal answers Vitoconnect's requests as that adapter. Then, with the adapter idle (not being sniffed or driven), back up its tokens:
 
 ```bash
 ember-router tokens -p "$ADAPTER" -o router_tokens_backup.nvm3
@@ -525,13 +525,18 @@ Launch with a single adapter. `start.sh` starts one `ember-sniff` for both captu
 ./start.sh ember-sniff -p tcp://192.168.1.42:6638 -c 19
 ```
 
-The adapter stays registered as a router with Vitoconnect but cannot answer it while sniffing, so the ViCare app eventually shows the router as timed out.
+The adapter stays registered as a router with Vitoconnect, so ViLocal answers what is sent to it, as the router would:
+- It acknowledges each message that asks for an acknowledgment, such as a thermostat's confirmation of a write.
+- It answers Vitoconnect's routing table requests, which Vitoconnect checks its routers with, with an empty table: the adapter routes nothing for other devices.
+- It answers Vitoconnect's other requests the way Ember Router's `--answer-coordinator-requests` does.
+
+The radio cannot acknowledge messages while sniffing, so the network still repeats each message to the adapter a few times, and the devices may look for a new route to the adapter now and then.
 
 ViLocal sends each command a single hop. Battery-powered thermostats receive messages through a nearby router, so ViLocal hands a thermostat's command to the router it last saw the thermostat use, and sends to other devices directly. That router or device must be within direct radio range of the adapter. After startup, ViLocal needs to see some traffic from a device before it can reach it, so allow a few minutes.
 
 ViLocal watches the capture to see whether each command arrives and resends it up to twice if it does not. A newer command for the same setting replaces an older one that is still pending, so an older value never overwrites a newer one. A sent command is a *requested* change until the thermostat reports the new value. Enable `optimistic_climate_control = true` so Home Assistant shows the requested setpoint immediately. Active sniffing is experimental; verify on your adapter and firmware.
 
-To check what happened to a command, look at the stderr output. ViLocal logs it with the prefix `Active sniffing:`, depending on `log_level`: problems such as a command it gives up on at `"warn"` (the default), every command it sends or resends at `"info"`, and what the capture then shows of each command at `"verbose"`. With `-vv`, `ember-sniff` also logs everything it sends.
+To check what happened to a command, look at the stderr output. ViLocal logs it with the prefix `Active sniffing:`, depending on `log_level`: problems such as a command it gives up on at `"warn"` (the default), every command it sends or resends at `"info"`, and what the capture then shows of each command, as well as the answers it sends as a router, at `"verbose"`. With `-vv`, `ember-sniff` also logs everything it sends.
 
 ### Read and Write Zigbee Attributes over MQTT
 

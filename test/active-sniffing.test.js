@@ -12,6 +12,7 @@ import {
   NVM3KEY_STACK_APS_FRAME_COUNTER as APS, NVM3KEY_STACK_NODE_DATA as NODE_DATA, NVM3KEY_STACK_NONCE_COUNTER as NONCE,
   NVM3KEY_STACK_RESTORED_EUI64 as RESTORED_EUI64, parseTokens, serializeTokens, tokenData
 } from 'ember-router/tokens';
+import { createCoordinatorResponder } from 'ember-router/coordinator-requests';
 import {
   readIdentity, zclFromPayload, buildFrame, createActiveSniffer, formatShortAddr
 } from '../active-sniffing.js';
@@ -300,7 +301,7 @@ async function sendingSniffer({ deliveryTimeoutMs = 10_000, nonce = 7266, aps = 
   const sent = [], logs = [];
   const sniffer = await createActiveSniffer({
     tokenFile: file, networkKey: TEST_KEY, deliveryTimeoutMs, readAfterWrite,
-    transmit: (frame, info) => sent.push(info), log: { info: line => logs.push(line), warn: line => logs.push(line) }
+    transmit: (frame, info) => sent.push({ ...info, frame }), log: { info: line => logs.push(line), warn: line => logs.push(line) }
   });
   return { file, sniffer, sent, logs };
 }
@@ -733,4 +734,114 @@ test('a token_state_file of another adapter is refused', async () => {
   tokenData(other, RESTORED_EUI64).fill(0x99);
   await writeFile(stateFile, serializeTokens(other).toString('hex'));
   await assert.rejects(createActiveSniffer({ tokenFile, stateFile, networkKey: TEST_KEY }), /belongs to another adapter/);
+});
+
+// --- answering like a router ---
+const COORDINATOR = Buffer.from([0x00, 0x00]);
+const ROUTER = Buffer.from([0x2c, 0xf6]); // on-wire 0xf62c, another router
+const coordinator = { src16: COORDINATOR, src64: Buffer.from('1122334455667788', 'hex'), panId: PAN };
+// a NWK-secured frame to this adapter as the capture parses it, from `identity` via the MAC hop `macSrc`
+function requestToUs(frame, { identity = coordinator, macSrc = identity.src16, macDst = US, nwkSeqNo = 2, apsCounter = 191 } = {}) {
+  pk(TEST_KEY);
+  const packet = parse(buildFrame({ identity, dst16: US, nextHop: US, networkKey: TEST_KEY, nwkCounter: 5, apsCounter, macSeqNo: 1, nwkSeqNo, ...frame }), 'wpan');
+  return { packet: { ...packet, src16: macSrc, dst16: macDst }, type: getPacketType(packet) };
+}
+const routingTableRequest = options => requestToUs({ zdp: { seqno: 76, index: 0 }, cluster: 0x0032, profile: 0, destinationEndpoint: 0, sourceEndpoint: 0 }, options);
+const BASIC_READ = '00320001000300050007000400'; // ZCL Version, Application Version, ..., as Vitoconnect reads them
+const basicRead = options => requestToUs({ zcl: zclFromPayload(BASIC_READ), cluster: 0x0000, profile: 260 }, options);
+
+async function answeringSniffer(options) {
+  const { sniffer, sent } = await sendingSniffer(options);
+  return { sniffer, frames: () => sent.map(info => ({ info, packet: parse(info.frame, 'wpan') })) };
+}
+
+test('buildFrame builds an APS ACK and a ZDO frame', () => {
+  pk(TEST_KEY);
+  const identity = readIdentity(parseTokens(backupHex()));
+  const common = { identity, dst16: COORDINATOR, networkKey: TEST_KEY, nwkCounter: 1, macSeqNo: 1, nwkSeqNo: 1 };
+  const ack = parse(buildFrame({ ...common, apsAck: true, cluster: 0x0032, profile: 0, destinationEndpoint: 0, sourceEndpoint: 0, apsCounter: 191 }), 'wpan').zbee_nwk.zbee_aps;
+  assert.deepEqual([ack.fc.type, ack.fc.ack_req, ack.counter, ack.cluster.readUInt16LE(0), ack.dst, ack.src], [2, false, 191, 0x0032, 0, 0]);
+  const zdo = parse(buildFrame({ ...common, zdp: { seqno: 76, status: Buffer.from([0]), data: Buffer.from([0, 0, 0]) }, cluster: 0x8032, profile: 0,
+    destinationEndpoint: 0, sourceEndpoint: 0, apsCounter: 4, apsAckRequest: false }), 'wpan').zbee_nwk.zbee_aps;
+  assert.deepEqual([zdo.fc.type, zdo.fc.ack_req, zdo.zbee_zdp.seqno, zdo.zbee_zdp.data.toString('hex')], [0, false, 76, '000000']);
+});
+
+test('a routing table request is answered like a router: an APS ACK, then an empty table, through the hop it came from', async () => {
+  const { sniffer, frames } = await answeringSniffer();
+  sniffer.observe(routingTableRequest());
+  await until(() => frames().length === 2, 'the APS ACK and the routing table response');
+  const [ack, response] = frames();
+  for (const { info, packet } of [ack, response]) {
+    assert.equal(info.routine, true);
+    assert.equal(packet.dst16.toString('hex'), '0000'); // MAC: the coordinator sent it directly
+    assert.equal(packet.zbee_nwk.dst.toString('hex'), '0000');
+    assert.equal(packet.zbee_nwk.src.toString('hex'), 'aabb');
+  }
+  const ackAps = ack.packet.zbee_nwk.zbee_aps;
+  assert.deepEqual([ackAps.fc.type, ackAps.counter, ackAps.cluster.readUInt16LE(0), ackAps.profile.readUInt16LE(0)], [2, 191, 0x0032, 0]);
+  const rsp = response.packet.zbee_nwk.zbee_aps;
+  assert.deepEqual([rsp.fc.type, rsp.fc.ack_req, rsp.counter, rsp.cluster.readUInt16LE(0), rsp.dst, rsp.src], [0, false, response.info.apsCounter, 0x8032, 0, 0]);
+  assert.deepEqual([rsp.zbee_zdp.seqno, rsp.zbee_zdp.status[0], rsp.zbee_zdp.data.toString('hex')], [76, 0x00, '000000']);
+  assert.deepEqual([ack.info.nwkCounter, response.info.nwkCounter], [START, START + 1]);
+});
+
+test('a retransmitted request is answered once; an APS retry only gets its APS ACK again', async () => {
+  const { sniffer, frames } = await answeringSniffer();
+  sniffer.observe(routingTableRequest());
+  await until(() => frames().length === 2, 'the first answers');
+  sniffer.observe(routingTableRequest()); // a MAC retry: the same NWK sequence number
+  sniffer.observe(routingTableRequest({ nwkSeqNo: 3 })); // an APS retry: a new NWK frame, the same APS counter
+  await until(() => frames().length === 3, 'the second APS ACK');
+  await sleep(50);
+  assert.equal(frames().length, 3);
+  assert.equal(frames()[2].packet.zbee_nwk.zbee_aps.fc.type, 2);
+  sniffer.observe(routingTableRequest({ nwkSeqNo: 4, apsCounter: 192 })); // a new request
+  await until(() => frames().length === 5, 'the answers to the new request');
+});
+
+test('only the copy delivered to this adapter is answered, through the router that delivered it', async () => {
+  const { sniffer, frames } = await answeringSniffer();
+  sniffer.observe(routingTableRequest({ macSrc: COORDINATOR, macDst: ROUTER })); // the first hop, to another router
+  await sleep(50);
+  assert.equal(frames().length, 0);
+  sniffer.observe(routingTableRequest({ macSrc: ROUTER })); // relayed to this adapter
+  await until(() => frames().length === 2, 'the answers');
+  assert.deepEqual(frames().map(({ packet }) => [packet.dst16.toString('hex'), packet.zbee_nwk.dst.toString('hex')]), [['2cf6', '0000'], ['2cf6', '0000']]);
+  assert.match(frames()[1].info.route, /MAC next hop 0xf62c \(the hop the request came from\)/);
+});
+
+test('the coordinator\'s ZCL requests get Ember Router\'s answers, other devices\' frames only their APS ACK', async () => {
+  const { sniffer, frames } = await answeringSniffer();
+  sniffer.observe(basicRead());
+  await until(() => frames().length === 2, 'the APS ACK and the Basic read response');
+  const rsp = frames()[1].packet.zbee_nwk.zbee_aps;
+  assert.deepEqual([rsp.cluster.readUInt16LE(0), rsp.profile.readUInt16LE(0), rsp.dst, rsp.src, rsp.fc.ack_req], [0x0000, 260, 1, 1, false]);
+  assert.equal(serialize(rsp.zbee_zcl, 'zbee_zcl').toString('hex'),
+    createCoordinatorResponder(0x1049)(0x0000, Buffer.from(BASIC_READ, 'hex')).payload.toString('hex'));
+  assert.equal(frames()[1].info.label, 'ZCL response to command 0x00 on cluster 0x0000 for 0x0000');
+
+  const child = { src16: CHILD, src64: Buffer.from('8877665544332211', 'hex'), panId: PAN };
+  sniffer.observe(basicRead({ identity: child, macSrc: PARENT, apsCounter: 9 }));
+  await until(() => frames().length === 3, 'the APS ACK for the device');
+  await sleep(50);
+  assert.equal(frames().length, 3);
+  const ack = frames()[2].packet;
+  assert.deepEqual([ack.dst16.toString('hex'), ack.zbee_nwk.dst.toString('hex'), ack.zbee_nwk.zbee_aps.fc.type, ack.zbee_nwk.zbee_aps.counter],
+    ['7856', '3412', 2, 9]); // through the parent the device's frame came from
+});
+
+test('a ZCL answer keeps the bytes zbtk does not decode, and manufacturer-specific requests need the manufacturer code the adapter is paired with (Ubisys)', async () => {
+  const { sniffer, frames } = await answeringSniffer();
+  sniffer.observe(requestToUs({ zcl: zclFromPayload('10330600070030' + '00003c00'), cluster: 0x0000, profile: 260 })); // refused reporting
+  await until(() => frames().length === 2, 'the answers');
+  const rsp = frames()[1].packet.zbee_nwk;
+  assert.equal(Buffer.concat([serialize(rsp.zbee_aps.zbee_zcl, 'zbee_zcl'), rsp.payload_tail]).toString('hex'), '18330787000700');
+
+  const mfgRead = (code, nwkSeqNo, apsCounter) =>
+    requestToUs({ zcl: zclFromPayload(`04${code}35000100`), cluster: 0x0000, profile: 260 }, { nwkSeqNo, apsCounter });
+  sniffer.observe(mfgRead('3412', 5, 201)); // for another manufacturer: only the APS ACK
+  await until(() => frames().length === 3, 'the APS ACK');
+  sniffer.observe(mfgRead('f210', 6, 202));
+  await until(() => frames().length === 5, 'the APS ACK and the answer');
+  assert.equal(serialize(frames()[4].packet.zbee_nwk.zbee_aps.zbee_zcl, 'zbee_zcl').toString('hex').slice(0, 10), '1cf2103501');
 });
