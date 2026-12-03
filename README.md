@@ -525,7 +525,8 @@ Launch with a single adapter. `start.sh` starts one `ember-sniff` for both captu
 ./start.sh ember-sniff -p tcp://192.168.1.42:6638 -c 19
 ```
 
-The adapter stays registered as a router with Vitoconnect, so ViLocal answers what is sent to it, as the router would:
+The adapter stays registered as a router with Vitoconnect, so ViLocal does what the router would do, and the ViCare app keeps showing the router online:
+- It sends a Link Status every 15 seconds, as every router does, so the routers nearby keep the adapter as their neighbor. It lists every router it hears. For a router that reports hearing the adapter, it uses the link quality that router reports, because the adapter cannot measure link quality while sniffing. Any other router gets the poorest link quality until it reports hearing the adapter.
 - It acknowledges each message that asks for an acknowledgment, such as a thermostat's confirmation of a write.
 - It answers Vitoconnect's routing table requests, which Vitoconnect checks its routers with, with an empty table: the adapter routes nothing for other devices.
 - It answers Vitoconnect's other requests the way Ember Router's `--answer-coordinator-requests` does.
@@ -536,7 +537,7 @@ ViLocal sends each command a single hop. Battery-powered thermostats receive mes
 
 ViLocal watches the capture to see whether each command arrives and resends it up to twice if it does not. A newer command for the same setting replaces an older one that is still pending, so an older value never overwrites a newer one. A sent command is a *requested* change until the thermostat reports the new value. Enable `optimistic_climate_control = true` so Home Assistant shows the requested setpoint immediately. Active sniffing is experimental; verify on your adapter and firmware.
 
-To check what happened to a command, look at the stderr output. ViLocal logs it with the prefix `Active sniffing:`, depending on `log_level`: problems such as a command it gives up on at `"warn"` (the default), every command it sends or resends at `"info"`, and what the capture then shows of each command, as well as the answers it sends as a router, at `"verbose"`. With `-vv`, `ember-sniff` also logs everything it sends.
+To check what happened to a command, look at the stderr output. ViLocal logs it with the prefix `Active sniffing:`, depending on `log_level`: problems such as a command it gives up on at `"warn"` (the default), every command it sends or resends at `"info"`, and what the capture then shows of each command, as well as what it sends as a router and which routers list the adapter in their Link Status, at `"verbose"`. With `-vv`, `ember-sniff` also logs everything it sends.
 
 ### Read and Write Zigbee Attributes over MQTT
 

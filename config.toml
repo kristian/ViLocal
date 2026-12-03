@@ -65,9 +65,9 @@ ember_zcl_seq_file = ".ember-zcl-seq"
 # the thermostats send nothing back to the adapter.
 # read_after_write = true
 #
-# like a router, ViLocal answers what is sent to the adapter, including Vitoconnect's requests the way
-# ember-router's --answer-coordinator-requests does, as an adapter paired with ember-router's
-# -m UBISYS_TECHNOLOGIES_GMBH (see the README).
+# like a router, ViLocal sends the adapter's Link Status every 15 s and answers what is sent to the adapter,
+# including Vitoconnect's requests the way ember-router's --answer-coordinator-requests does, as an adapter
+# paired with ember-router's -m UBISYS_TECHNOLOGIES_GMBH (see the README).
 #
 # for a single adapter set pass_through_commands above to a FIFO path (not true): start.sh then starts one
 # ember-sniff that sends the commands from that FIFO and captures into named_pipe.

@@ -14,7 +14,7 @@ import {
 } from 'ember-router/tokens';
 import { createCoordinatorResponder } from 'ember-router/coordinator-requests';
 import {
-  readIdentity, zclFromPayload, buildFrame, createActiveSniffer, formatShortAddr
+  readIdentity, zclFromPayload, buildFrame, buildLinkStatus, createActiveSniffer, formatShortAddr
 } from '../active-sniffing.js';
 
 // --- synthetic token backup (no real network values) ---
@@ -664,6 +664,20 @@ test('concurrent builds never share a frame counter or sequence number', async (
   }
 });
 
+test('frames are transmitted in the order of their NWK frame counters, also while their block is persisted', async () => {
+  // a neighbor drops a frame whose counter is not above one it has received: a write must not go out after a later Link Status
+  const { sniffer, sent } = await sendingSniffer();
+  const write = sniffer.send(SEND); // the first frame persists the block: both wait for it
+  const stop = sniffer.startLinkStatus();
+  try {
+    await write;
+    await until(() => sent.length === 2, 'the write and the Link Status');
+    assert.deepEqual(sent.map(info => [info.routine ?? false, info.nwkCounter]), [[false, START], [true, START + 1]]);
+  } finally {
+    stop();
+  }
+});
+
 test('the token backup holds the block of the counters in use, so it is written once per 4096 frames, and a restart continues at the next block', async () => {
   const { file, sniffer } = await freshSniffer({ nonce: 7266, aps: 3 });
   await sniffer.build({ addr: CHILD_ADDR, payload: SETPOINT_ZCL, cluster: 0x0201 });
@@ -844,4 +858,63 @@ test('a ZCL answer keeps the bytes zbtk does not decode, and manufacturer-specif
   sniffer.observe(mfgRead('f210', 6, 202));
   await until(() => frames().length === 5, 'the APS ACK and the answer');
   assert.equal(serialize(frames()[4].packet.zbee_nwk.zbee_aps.zbee_zcl, 'zbee_zcl').toString('hex').slice(0, 10), '1cf2103501');
+});
+
+// --- Link Status ---
+const router = { src16: ROUTER, src64: Buffer.from('2233445566778899', 'hex'), panId: PAN };
+// a router's Link Status as the capture parses it (`links`: [{ address, cost }], the same cost both ways)
+function linkStatusOf(identity, links, nwkSeqNo = 1) {
+  pk(TEST_KEY);
+  const packet = parse(buildLinkStatus({
+    identity, links: links.map(({ address, cost }) => ({ address, incoming: cost, outgoing: cost })), networkKey: TEST_KEY, nwkCounter: 9, macSeqNo: 1, nwkSeqNo
+  }), 'wpan');
+  return { packet, type: getPacketType(packet) };
+}
+const linkItems = packet => packet.zbee_nwk.cmd.link.items.map(item => [item.address.toString('hex'), item.incoming_cost, item.outgoing_cost]);
+
+test('buildLinkStatus builds a Link Status like the other routers send it', () => {
+  pk(TEST_KEY);
+  const identity = readIdentity(parseTokens(backupHex()));
+  const p = parse(buildLinkStatus({ identity, links: [{ address: COORDINATOR, incoming: 7, outgoing: 0 }, { address: ROUTER, incoming: 3, outgoing: 3 }],
+    networkKey: TEST_KEY, nwkCounter: 1, macSeqNo: 1, nwkSeqNo: 1 }), 'wpan');
+  assert.deepEqual([p.dst16.toString('hex'), p.fc.ack_request, p.src16.toString('hex')], ['ffff', false, 'aabb']);
+  assert.deepEqual([p.zbee_nwk.dst.toString('hex'), p.zbee_nwk.radius, p.zbee_nwk.fc.type, p.zbee_nwk.src64.toString('hex')], ['fcff', 1, 1, '0011223344556677']);
+  assert.equal(p.zbee_nwk.sec.counter, 1);
+  assert.equal(getPacketType(p), 'NWK_CMD_LINK_STATUS');
+  const { first, last, count } = p.zbee_nwk.cmd.link;
+  assert.deepEqual([first, last, count], [true, true, 2]);
+  assert.deepEqual(linkItems(p), [['0000', 7, 0], ['2cf6', 3, 3]]);
+});
+
+test('the Link Status lists every router heard, with the cost a router reports once it lists this adapter, every interval', async t => {
+  const { sniffer, frames } = await answeringSniffer();
+  assert.equal(sniffer.observe(linkStatusOf(router, [{ address: US, cost: 3 }, { address: COORDINATOR, cost: 1 }])),
+    'Active sniffing: 0xf62c lists this adapter in its Link Status, with link cost 3');
+  assert.equal(sniffer.observe(linkStatusOf(router, [{ address: US, cost: 3 }], 2)), undefined); // nothing new
+  assert.equal(sniffer.observe(linkStatusOf(coordinator, [{ address: ROUTER, cost: 1 }])), undefined); // heard, but does not list this adapter
+  sniffer.observe(linkStatusOf({ ...router, src16: Buffer.from([0x15, 0x32]) }, [{ address: US, cost: 5 }]), Date.now() - 50_000); // not heard for too long
+
+  const stop = sniffer.startLinkStatus(20);
+  t.after(stop);
+  await until(() => frames().length === 2, 'two Link Status frames');
+  for (const { info, packet } of frames()) {
+    assert.equal(info.routine, true);
+    assert.equal(info.label, 'Link Status (0x0000 not listing this adapter yet, 0xf62c with link cost 3)');
+    // the coordinator with the poorest cost from it and an unknown cost to it, the router with the cost it reports
+    assert.deepEqual(linkItems(packet), [['0000', 7, 0], ['2cf6', 3, 3]]);
+  }
+  assert.equal(frames()[1].info.nwkCounter, frames()[0].info.nwkCounter + 1);
+
+  assert.equal(sniffer.observe(linkStatusOf(router, [{ address: COORDINATOR, cost: 1 }], 3)),
+    'Active sniffing: 0xf62c no longer lists this adapter in its Link Status');
+  const sent = frames().length;
+  await until(() => frames().length > sent, 'the next Link Status');
+  assert.equal(frames().at(-1).info.label, 'Link Status (0x0000 not listing this adapter yet, 0xf62c not listing this adapter yet)');
+  assert.deepEqual(linkItems(frames().at(-1).packet), [['0000', 7, 0], ['2cf6', 7, 0]]);
+
+  stop();
+  await sleep(10);
+  const stopped = frames().length;
+  await sleep(60);
+  assert.equal(frames().length, stopped);
 });

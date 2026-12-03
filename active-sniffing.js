@@ -45,6 +45,12 @@ const APS_FCF = Buffer.from([0x40]); // Data, unicast, ACK req, no APS security
 const APS_FC = { ext_header: false, ack_req: true, security: false, ack_format: false, delivery: 0, type: 0 };
 const APS_FCF_NO_ACK = Buffer.from([0x00]); // the same, without requesting an APS ACK
 const APS_FCF_ACK = Buffer.from([0x02]); // APS ACK, with endpoints, cluster and profile
+// a Link Status, as the other routers send it: to all neighbors without MAC ACK request, a NWK command with
+// the extended source address, for all routers (0xfffc) and only one hop
+const MAC_FCF_BROADCAST = Buffer.from([0x41, 0x88]); // Data, PAN-id compression, short dst+src
+const MAC_BROADCAST = Buffer.from([0xff, 0xff]);
+const NWK_FCF_LINK_STATUS = Buffer.from([0x09, 0x12]); // Command, protocol version 2, secured, extended source
+const ALL_ROUTERS = Buffer.from([0xfc, 0xff]);
 const SEC_SCF = Buffer.from([0x28]); // key id 1 (network key), extended nonce
 const SEC_CONTROL = { verified_fc: 0, ext_nonce: true, key_id: 1, sec_level: 0 };
 
@@ -55,13 +61,14 @@ function uint16le(value) {
 }
 
 // The MAC and NWK headers of a NWK-secured frame from this adapter; `nwk` adds the
-// payload (zbee_aps or a NWK command) and may override NWK header fields.
-function secureFrame({ identity, dst16, nextHop = dst16, networkKey, nwkCounter, keySeqno = 0, macSeqNo, nwkSeqNo, nwk }) {
+// payload (zbee_aps or a NWK command) and may override NWK header fields. A
+// `broadcast` goes to all neighbors and asks none of them for a MAC ACK.
+function secureFrame({ identity, dst16, nextHop = dst16, broadcast = false, networkKey, nwkCounter, keySeqno = 0, macSeqNo, nwkSeqNo, nwk }) {
   const frame = {
-    fcf: MAC_FCF, fc: { ...MAC_FC },
+    fcf: broadcast ? MAC_FCF_BROADCAST : MAC_FCF, fc: { ...MAC_FC, ack_request: !broadcast },
     seq_no: macSeqNo & 0xff,
     dst_pan: identity.panId,
-    dst16: Buffer.from(nextHop),
+    dst16: Buffer.from(broadcast ? MAC_BROADCAST : nextHop),
     src16: identity.src16,
     zbee_nwk: {
       fcf: NWK_FCF, fc: { ...NWK_FC },
@@ -111,6 +118,27 @@ export function buildFrame({ identity, dst16, nextHop = dst16, zcl, zdp, apsAck 
   });
 }
 
+// Build a Link Status, which every router sends its neighbors every 15 s: the
+// routers it hears, each with the cost of the link from it (incoming) and to it
+// (outgoing, 0 while unknown): `links`: [{ address: on-wire short address, incoming, outgoing }].
+export function buildLinkStatus({ identity, links, networkKey, nwkCounter, keySeqno, macSeqNo, nwkSeqNo }) {
+  return secureFrame({
+    identity, dst16: ALL_ROUTERS, broadcast: true, networkKey, nwkCounter, keySeqno, macSeqNo, nwkSeqNo,
+    nwk: {
+      fcf: NWK_FCF_LINK_STATUS, fc: { ...NWK_FC, type: 1, ext_src: true },
+      radius: 1,
+      src64: identity.src64,
+      cmd: {
+        id: Buffer.from([0x08]),
+        link: {
+          first: true, last: true, count: links.length,
+          items: links.map(({ address, incoming, outgoing }) => ({ address: Buffer.from(address), incoming_cost: incoming, outgoing_cost: outgoing }))
+        }
+      }
+    }
+  });
+}
+
 // Turn the ZCL payload hex that attribute-commands.js produces into the parsed
 // zbee_zcl object buildFrame embeds.
 export function zclFromPayload(payloadHex) {
@@ -148,6 +176,10 @@ const MAX_COUNTER = 0xffffffff;
 const MANUFACTURER_CODE = 0x10f2;
 const ZDO_ROUTING_TABLE_REQUEST = 0x0032, ZDO_ROUTING_TABLE_RESPONSE = 0x8032;
 const MAX_ANSWERING = 8; // frames being answered at a time, as Ember Router queues its answers
+const LINK_STATUS_MS = 15_000; // how often routers send their Link Status (nwkLinkStatusPeriod)
+const NEIGHBOR_AGE_MS = 3 * LINK_STATUS_MS; // a router not heard for 3 Link Status periods is no longer a neighbor
+const MAX_LINKS = 20; // a Link Status of this adapter stays within one frame
+const UNCONFIRMED_COST = 7; // the poorest link cost, for a router heard that does not report hearing this adapter yet
 // Network Status codes after which a parent could not deliver yet, but a resent frame can get through
 const RESEND_ON_STATUS = new Set([0x05, 0x06]); // no indirect capacity, indirect transaction expiry
 // Network Status codes rejecting this adapter's security state, never worked around by resending
@@ -260,6 +292,9 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
   const pending = new Set(); // tracked commands not yet settled, including ones still reserving their first frame
   const reported = new Map(); // frames already reported (retransmissions keep NWK source + sequence number)
   const answered = new Map(), answeredAps = new Map(); // frames (NWK source + sequence number) and APS frames already answered
+  // routers heard sending their Link Status: on-wire short address (hex) -> { address, at,
+  // cost: the link cost from this adapter they report, while they list it }
+  const neighbors = new Map();
   const respondZcl = createRequestResponder(MANUFACTURER_CODE); // the ZCL answers of Ember Router's --answer-coordinator-requests
   let answering = 0;
   const capturing = Promise.withResolvers(); // resolved by the first captured packet
@@ -443,6 +478,28 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
   // report a captured frame once, however often it is retransmitted or relayed
   const firstReport = (key, now) => firstSeen(reported, key, now);
 
+  // A router's Link Status lists the routers it hears, with the cost of each
+  // link. The adapter hears this router, so it lists it in its own Link Status,
+  // as a router does; a router listing the adapter hears it as well. Returns a
+  // diagnostic line when a router starts or stops listing the adapter.
+  function learnLinks(nwk, now) {
+    const link = nwk.cmd.link, key = nwk.src.toString('hex');
+    if (!Array.isArray(link?.items)) {
+      return undefined;
+    }
+    const listed = link.items.find(item => Buffer.isBuffer(item.address) && item.address.equals(identity.src16));
+    const known = neighbors.get(key);
+    // the cost of the link from this adapter, as the router measures it; a partial Link Status keeps the last one
+    const cost = listed?.incoming_cost >= 1 ? listed.incoming_cost : link.first && link.last ? undefined : known?.cost;
+    neighbors.set(key, { address: Buffer.from(nwk.src), cost, at: now });
+    if (cost !== undefined && cost !== known?.cost) {
+      return `Active sniffing: ${formatShortAddr(nwk.src)} lists this adapter in its Link Status, with link cost ${cost}`;
+    } else if (cost === undefined && known?.cost !== undefined) {
+      return `Active sniffing: ${formatShortAddr(nwk.src)} no longer lists this adapter in its Link Status`;
+    }
+    return undefined;
+  }
+
   // Answer a frame addressed to this adapter the way a router does: in router
   // mode the adapter's firmware sends the APS ACK and answers ZDO requests, and
   // Ember Router answers the coordinator's ZCL requests (the same answers are
@@ -525,6 +582,37 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
     },
     send,
 
+    // Send a Link Status now and then every `intervalMs`, as every router does.
+    // It lists the routers this adapter hears. For a router that lists the
+    // adapter, it uses the cost the router reports for the link, in both
+    // directions: the adapter cannot measure link quality while sniffing. For
+    // any other router, it reports the poorest cost and the cost to the router
+    // as unknown, as a router does for a neighbor that does not list it yet.
+    // Returns a function that stops it.
+    startLinkStatus(intervalMs = LINK_STATUS_MS) {
+      if (typeof transmit !== 'function') {
+        throw new Error('active sniffing requires a transmit function to send frames.');
+      }
+      const sendLinkStatus = () => {
+        const now = Date.now();
+        for (const [key, neighbor] of neighbors) {
+          now - neighbor.at >= NEIGHBOR_AGE_MS && neighbors.delete(key);
+        }
+        const links = [...neighbors.values()].sort((a, b) => a.address.readUInt16LE(0) - b.address.readUInt16LE(0)).slice(0, MAX_LINKS)
+          .map(({ address, cost }) => ({ address, incoming: cost ?? UNCONFIRMED_COST, outgoing: cost ?? 0 }));
+        const listed = links.map(({ address, outgoing }) => outgoing
+          ? `${formatShortAddr(address)} with link cost ${outgoing}`
+          : `${formatShortAddr(address)} not listing this adapter yet`).join(', ');
+        sendRoutine({ label: `Link Status (${listed || 'no router heard yet'})`, route: 'to all neighboring routers', dst16: ALL_ROUTERS, nextHop: MAC_BROADCAST },
+          counters => buildLinkStatus({ identity, links, networkKey: key, ...counters }))
+          .catch(error => log.warn(`Active sniffing: could not send the Link Status: ${error.message}`));
+      };
+      sendLinkStatus();
+      const timer = setInterval(sendLinkStatus, intervalMs);
+      timer.unref?.();
+      return () => clearInterval(timer);
+    },
+
     // Inspect one captured packet (a zbtk cap filter context). Learns the parents
     // of sleepy end devices from their polls, and returns a diagnostic line when
     // the capture shows what happened to a recently built frame (else undefined):
@@ -566,8 +654,12 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
         return undefined;
       }
       const nwk = wpan.zbee_nwk;
-      if (Buffer.isBuffer(nwk?.src) && Buffer.isBuffer(nwk?.dst) && nwk.dst.equals(identity.src16)) {
-        answer(wpan, nwk, now); // like a router, whether or not this adapter sent anything
+      if (Buffer.isBuffer(nwk?.src) && Buffer.isBuffer(nwk?.dst)) { // like a router, whether or not this adapter sent anything
+        if (nwk.dst.equals(identity.src16)) {
+          answer(wpan, nwk, now);
+        } else if (nwk.cmd?.id?.[0] === 0x08) { // Link Status
+          return learnLinks(nwk, now);
+        }
       }
       if (!submitted.length) {
         return undefined;

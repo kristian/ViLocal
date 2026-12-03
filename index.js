@@ -668,7 +668,8 @@ if (passThrough) {
       passThroughOutput.on('error', error => logger.warn(`Active sniffing: transport ${passThroughOutput === stdout ? 'stdout' : config.pass_through_commands} failed: ${error.message}`));
       activeSniffer.writeWithoutResponse && logger.info('Active sniffing: writing with Write Attributes No Response and no APS ACK request; a captured relay is the only delivery evidence');
       activeSniffer.readAfterWrite && logger.info('Active sniffing: reading each written attribute back once the write is delivered, as Vitoconnect does');
-      logger.info('Active sniffing: answering what is sent to this adapter as a router');
+      logger.info('Active sniffing: answering what is sent to this adapter as a router, and sending its Link Status every 15 s once capture runs');
+      activeSniffer.capturing.then(() => activeSniffer.startLinkStatus());
       // builds, transmits and follows the frame's delivery, resending it if a parent could not deliver it
       sendZcl = ({ addr, endpoint, clusterId, payload, label, readBack }) =>
         activeSniffer.send({ addr, payload, cluster: clusterId, endpoint, label, readBack });
