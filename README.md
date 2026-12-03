@@ -39,7 +39,7 @@ This guide describes how to set-up ViLocal using a Raspberry Pi and a Home Assis
 
 The first step is to set-up your ZigBee sniffing hardware. This set-up is done on a clean Raspberry Pi with Raspberry Pi OS Lite (aka Raspbian w/o a desktop environment), however as mentioned beforehand, it should work on similar hardware / VMs as well.
 
-Depending on which [capture hardware](https://github.com/kristian/zbtk/blob/main/docs/tested-capture-devices.md) you plan on using, follow the set-up instructions provided. In my case I was first using a Ubisys Wireshark stick and later switched to an SMLIGHT SLZB-06M ethernet dongle. For both devices the set-up was quite straight forward. A major advantage of the SMLIGHT dongle, compared to the Ubisys stick is, that it can be freely placed anywhere in your house using ethernet / PoE and also the set-up does not require any drivers or manual patching of the Linux kernel. The SMLIGHT dongle is a true "out-of-the-box" solution, just make sure the device & radio firmware are up-to-date, by using the OTA update in its web UI and you are ready to go! 
+Depending on which [capture hardware](https://github.com/kristian/zbtk/blob/main/docs/tested-capture-devices.md) you plan on using, follow the set-up instructions provided. ViLocal was first developed with a Ubisys Wireshark stick and later with an SMLIGHT SLZB-06M ethernet dongle. Both are quite straightforward to set up. A major advantage of the SMLIGHT dongle, compared to the Ubisys stick is, that it can be freely placed anywhere in your house using ethernet / PoE and also the set-up does not require any drivers or manual patching of the Linux kernel. The SMLIGHT dongle is a true "out-of-the-box" solution, just make sure the device & radio firmware are up-to-date, by using the OTA update in its web UI and you are ready to go! 
 
 Install [Node.js](https://nodejs.org/en/download) 22.12.0 or later, preferably an LTS version. Check the current engine requirement in [`package.json`](package.json). Any installation method from the Node.js website works. To [run ViLocal as a service](#4-run-vilocal-as-a-service), a system-wide installation is easiest, because the service runs as `root` and then finds `node` and the globally installed tools. Version managers such as nvm install Node.js for your user only.
 
@@ -632,6 +632,8 @@ actions:
     target:
       entity_id: switch.vilocal_thermostat_bedroom_external_window_open
 ```
+
+ViLocal only sets the thermostat's External Window Open attribute and never moves the valve itself. Valve control stays with Vitoconnect, which also handles ViCare's dynamic hydraulic balancing: it notices the open window shortly after and turns the valve down over a few minutes. Compared to the thermostat's built-in window open detection, this reacts about a minute faster and closes the valve further. It does not wait for the room temperature to drop, and it has no 30-minute limit: it stays active until the attribute is set back to `false`.
 
 ### Thermostat Modes and Child Lock
 
