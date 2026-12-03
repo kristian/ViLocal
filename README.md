@@ -82,9 +82,88 @@ sudo npm install -g ember-sniff
 
 Nice, first steps complete and you are now ready to capture first packets in your ViCare ZigBee network.
 
-### 2. Find the Channel of your ViCare Network and sniff for your Network Key
+### 2. Find the Channel and Network Key of your ViCare Network
 
-The next goal is to find the needed credentials to be able to sniff into the ViCare network. Most notably we have to find the channel of the ViCare ZigBee network, as well as the so called "Network Key", used for encrypting the traffic in the network. Let's get started.
+To read your ViCare network, ViLocal needs two things: the channel the network uses, and the so called "Network Key", which encrypts the traffic in the network. There are two ways to find them:
+
+- **Recommended: pair your adapter as a router.** If your capture device is an EmberZNet adapter, such as the SMLIGHT SLZB-06M, add it to your ViCare network as a repeater. The network then hands it the key, and Ember Router shows you the channel and the key. You need this pairing anyway if you later want to change thermostat settings ([step 5](#5-optional-enable-thermostat-writes)).
+- **Fallback: sniff the key while a device joins.** This works with every capture device and adds nothing to your network. However, it needs a spare ViCare device, or you re-pair one of your thermostats. Use it if your capture device can't act as a router (such as the Ubisys stick), if you want to keep your set-up purely passive, or if pairing the adapter fails.
+
+> [!NOTE]
+> The paired adapter shows up as a repeater in the ViCare app. If you only read your devices and don't enable writes in step 5, the app shows this repeater as offline, because an adapter that only captures can't answer the network. If that bothers you, use the fallback.
+
+#### Recommended: Pair your Adapter as a Router
+
+The adapter needs EmberZNet coordinator (NCP) firmware, so Ember Router can operate it as a Zigbee router. See the "Writing via Ember Router" column in [Tested Devices](#tested-devices) for the adapters tested as a router. With a single adapter, pair the one you capture with. With two adapters, pair the one that will send the commands. Stop any process using that adapter, such as `ember-sniff` or ViLocal, before pairing.
+
+Install Ember Router 2.8.0 or later:
+
+```bash
+sudo npm install -g ember-router
+ADAPTER=tcp://192.168.1.42:6638
+```
+
+Replace `ADAPTER` with your adapter's TCP address or serial port. Run the following steps in the same shell, so the variables are available throughout set-up. The install-code and link-key commands use `zbtk`, which you installed in step 1. If your adapter is already paired with your ViCare network, skip to step 6.
+
+1. Generate a random install code with a valid checksum. Keep the printed code for the ViCare app.
+
+   ```bash
+   INSTALL_CODE=$(zbtk ic generate)
+   printf '%s\n' "$INSTALL_CODE"
+   ```
+
+2. Derive the link key from the full install code, including its checksum.
+
+   ```bash
+   LINK_KEY=$(zbtk ic link "$INSTALL_CODE")
+   ```
+
+3. For a fresh setup, reset the adapter and copy the EUI64 it prints. `reset --yes` erases saved network membership and NVM3 tokens.
+
+   ```bash
+   ember-router reset -p "$ADAPTER" --yes
+   ```
+
+4. In the ViCare app, go to **Einstellungen → Komponenten hinzufügen → ViCare Smart Climate Komponente** and select **ViCare Repeater (Unterputz)**. Enter the adapter's EUI64 and the install code from step 1.
+
+5. When the app asks you to press the pairing button, start the join using the derived link key.
+
+   ```bash
+   ember-router join -p "$ADAPTER" -l "$LINK_KEY" \
+     -m UBISYS_TECHNOLOGIES_GMBH --answer-interview
+   ```
+
+   The join command can exit before ViCare finishes adding the repeater. Wait for the app to complete setup before using the adapter again.
+
+6. Show the channel and the network key.
+
+   ```bash
+   ember-router tokens -p "$ADAPTER" --show-network-key
+   ```
+
+   This only reads the adapter and changes nothing. It prints, for example:
+
+   ```text
+   Adapter EUI64: 00124b0001020304
+   Network: PAN 0x8cde on channel 19.
+   Network key: 7c3e9a41d05b28f6e4a1c9073b5d82fe (key sequence number 0). Keep it private.
+   ```
+
+   Note the channel, `19` in this example, and the network key. Keep the key private: anyone who has it can read your ViCare network.
+
+To check that capturing works, capture with the key. With two adapters, use your capture adapter's address instead of `$ADAPTER`:
+
+```bash
+export ZBTK_CRYPTO_PKS=7c3e9a41d05b28f6e4a1c9073b5d82fe
+ember-sniff -p "$ADAPTER" -c 19 | zbtk cap --log attribute
+```
+
+After a while (depending on how busy your ZigBee network is), you should see attributes of your ViCare devices, such as their temperatures. Stop it with Ctrl+C.
+
+<details>
+<summary><b>Fallback: Sniff the Network Key while a Device Joins</b></summary>
+
+Find the channel of your network first, then capture the network key while a ViCare device joins.
 
 Follow the [installation instructions of the ZigBee Toolkit](https://github.com/kristian/zbtk?tab=readme-ov-file#installation). Then start executing the steps as described in the [application example of the ZigBee Toolkit](https://github.com/kristian/zbtk?tab=readme-ov-file#application-examples), to check for which ZigBee channel is used by your ViCare network.
 
@@ -139,6 +218,8 @@ Key was automatically added to pre-configured key list
 
 Cool! You successfully sniffed `52f0fe8052ebb35907daa243c95a2ff4`, which is the Network Key of your ViCare network.
 
+</details>
+
 ### 3. Prepare Home Assistant / ViLocal
 
 Now that we know the channel & network key of our ViCare network, we can continue setting up Home Assistant (or any MQTT broker / home automation system, that you would like to use for that manner). In case you don't have a MQTT broker yet, or you want to use the most simple / straight forward set-up, follow the [installation instructions of the MQTT integration for Home Assistant](https://www.home-assistant.io/integrations/mqtt/). During the installation the MQTT installation will prompt you for whether you would like to use an existing broker, or install the Mosquitto add-on. We recommend setting up Mosquitto as your broker, as the whole set-up will be done by the MQTT integration.
@@ -176,7 +257,7 @@ In case you used a `git clone`, it might be more favorable for you to copy the c
 
 Now change the following options:
 
-- `network_key`: To the previously captured network key, so `52f0fe8052ebb35907daa243c95a2ff4` in this example
+- `network_key`: To the network key you found in step 2
 - `mqtt.url`: To the broker URL / the host of your Home Assistant installation, e.g.: `mqtt://192.168.1.10:1883`
 - `mqtt.username` and `mqtt.password`: To the user and password that we created in the last step. User `mqtt`, password `abcd1234`
 
@@ -343,52 +424,15 @@ ViLocal supports three ways to get a command onto the ViCare network. All of the
 
 If you have a spare adapter, prefer two adapters. With a single adapter, choose active sniffing when uninterrupted capture matters and your devices are within direct range, or Ember Router shared mode when you need its routing and delivery confirmation.
 
-Active sniffing starts from the same set-up: pair the adapter as a router once with Ember Router, as described below. Then back up its tokens and switch it over, see [Single Adapter via Active Sniffing](#single-adapter-via-active-sniffing).
+Active sniffing starts from the same set-up: the adapter you paired as a router in [step 2](#2-find-the-channel-and-network-key-of-your-vicare-network). Then back up its tokens and switch it over, see [Single Adapter via Active Sniffing](#single-adapter-via-active-sniffing).
 
 #### Set Up Ember Router
 
-The examples use Ember Router 2.7.2 or later. `--answer-coordinator-requests` answers Basic attribute reads, Basic Power Source Configure Reporting, and Identify requests while the router session is open. The install-code and link-key commands below require `zbtk` on your `PATH`. You can install it with `sudo npm install -g zbtk` as shown in the capture setup.
+Every write mode needs an adapter paired as a router on your ViCare network. If you followed the recommended way in [step 2](#2-find-the-channel-and-network-key-of-your-vicare-network), your adapter already is. If you used the fallback there, or want to write with a second adapter, pair that adapter now, as described in [Recommended: Pair your Adapter as a Router](#recommended-pair-your-adapter-as-a-router) (steps 1 to 5), then come back here. With a single adapter for capture and writes, pair the adapter you capture with.
 
-Pass the manufacturer code used during pairing when resuming the router. The writing adapter needs EmberZNet coordinator (NCP) firmware so Ember Router can operate it as a Zigbee router. For a shared setup, pair the adapter you will also use for sniffing. Stop any process using that adapter before pairing. If it already has saved router membership on the target network, skip to the optional check in step 5.
+The examples use Ember Router 2.7.2 or later. Pass the manufacturer code used during pairing, `-m UBISYS_TECHNOLOGIES_GMBH`, when resuming the router. `--answer-coordinator-requests` answers Basic attribute reads, Basic Power Source Configure Reporting, and Identify requests while the router session is open.
 
-```bash
-sudo npm install -g ember-router
-ADAPTER=tcp://192.168.1.43:6638
-```
-
-Replace `ADAPTER` with your adapter's TCP address or serial port. Run the following steps in the same shell so the variables are available throughout setup.
-
-1. Generate a random install code with a valid checksum. Keep the printed code for the ViCare app.
-
-   ```bash
-   INSTALL_CODE=$(zbtk ic generate)
-   printf '%s\n' "$INSTALL_CODE"
-   ```
-
-2. Derive the link key from the full install code, including its checksum.
-
-   ```bash
-   LINK_KEY=$(zbtk ic link "$INSTALL_CODE")
-   ```
-
-3. For a fresh setup, reset the adapter and copy the EUI64 it prints. `reset --yes` erases saved network membership and NVM3 tokens.
-
-   ```bash
-   ember-router reset -p "$ADAPTER" --yes
-   ```
-
-4. In the ViCare app, go to **Einstellungen → Komponenten hinzufügen → ViCare Smart Climate Komponente** and select **ViCare Repeater (Unterputz)**. Enter the adapter's EUI64 and the install code from step 1.
-
-5. When the app asks you to press the pairing button, start the join using the derived link key.
-
-   ```bash
-   ember-router join -p "$ADAPTER" -l "$LINK_KEY" \
-     -m UBISYS_TECHNOLOGIES_GMBH --answer-interview
-   ```
-
-   The join command can exit before ViCare finishes adding the repeater. Wait for the app to complete setup before using the adapter again.
-
-   **Optional check:** Run `ember-router -p "$ADAPTER" -m UBISYS_TECHNOLOGIES_GMBH --answer-coordinator-requests --log-level info` to confirm it resumes the saved network. Stop it with Ctrl+C after it reports the resumed network so the launcher can open its own `ember-router write` session.
+**Optional check:** Run `ember-router -p "$ADAPTER" -m UBISYS_TECHNOLOGIES_GMBH --answer-coordinator-requests --log-level info` to confirm it resumes the saved network. Stop it with Ctrl+C after it reports the resumed network so the launcher can open its own `ember-router write` session.
 
 #### Configure ViLocal
 
@@ -476,7 +520,7 @@ Active sniffing lets **one** adapter capture and send at the same time, without 
 
 ViLocal sends as the adapter itself, using the router identity stored in the adapter's **token backup**; it never poses as Vitoconnect or any other device. This needs Ember Router 2.7.2 or later (for the `tokens` command) and `ember-sniff` 1.6 or later.
 
-The adapter must already be a joined router on the ViCare network — pair it exactly as in [Set Up Ember Router](#set-up-ember-router) above, including `-m UBISYS_TECHNOLOGIES_GMBH`: ViLocal answers Vitoconnect's requests as that adapter. Then, with the adapter idle (not being sniffed or driven), back up its tokens:
+The adapter must already be a joined router on the ViCare network — pair it exactly as in [step 2](#recommended-pair-your-adapter-as-a-router) above, including `-m UBISYS_TECHNOLOGIES_GMBH`: ViLocal answers Vitoconnect's requests as that adapter. Then, with the adapter idle (not being sniffed or driven), back up its tokens:
 
 ```bash
 ember-router tokens -p "$ADAPTER" -o router_tokens_backup.nvm3
