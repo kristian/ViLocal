@@ -3,7 +3,7 @@ import { Buffer } from 'node:buffer';
 import { serialize } from 'zbtk/serialize';
 import { parse } from 'zbtk/parse';
 import {
-  NVM3KEY_STACK_APS_FRAME_COUNTER, NVM3KEY_STACK_NODE_DATA, NVM3KEY_STACK_NONCE_COUNTER, NVM3KEY_STACK_RESTORED_EUI64,
+  NONCE_COUNTER_BLOCK, NVM3KEY_STACK_APS_FRAME_COUNTER, NVM3KEY_STACK_NODE_DATA, NVM3KEY_STACK_NONCE_COUNTER, NVM3KEY_STACK_RESTORED_EUI64,
   parseTokens, serializeTokens, tokenData
 } from 'ember-router/tokens';
 
@@ -123,6 +123,7 @@ const formatStatus = (code, names) => `0x${code.toString(16).padStart(2, '0')} (
 
 const DELIVERY_TIMEOUT_MS = 12_000; // longer than a parent holds a frame for its sleepy child (≈ 7.7 s), plus a poll
 const RESENDS = 2;
+const MAX_COUNTER = 0xffffffff;
 // Network Status codes after which a parent could not deliver yet, but a resent frame can get through
 const RESEND_ON_STATUS = new Set([0x05, 0x06]); // no indirect capacity, indirect transaction expiry
 // Network Status codes rejecting this adapter's security state, never worked around by resending
@@ -132,10 +133,11 @@ const REJECTED_STATUS = new Set([0x11, 0x12]); // bad frame counter, bad key seq
  * Create a writer that turns ZCL payloads into on-air frame bytes for the
  * sniffing adapter, keeping all key, counter and addressing state in ViLocal.
  *
- * The outgoing NWK frame counter (and APS counter) are seeded from the token
- * backup and advanced + persisted back into the same backup file before every
- * frame, so a restart (or re-importing the backup into the router with ember-zli)
- * never reuses a counter.
+ * The outgoing NWK frame counter continues from the token backup the way the
+ * adapter's firmware does after a boot: at the start of the block after the
+ * token's, which is persisted before the first frame uses it (see buildAttempt()), so
+ * a restart (or restoring the backup to the router with
+ * `ember-router tokens --restore`) never reuses a counter.
  *
  * `send()` hands each frame to `transmit(frame, info)` and follows its delivery
  * in the capture, because a single raw transmit has no stack retries: a frame
@@ -209,14 +211,18 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
   }
   const identity = readIdentity(tokens);
   const nonceToken = tokenFor(tokens, NVM3KEY_STACK_NONCE_COUNTER);
-  const apsToken = tokenFor(tokens, NVM3KEY_STACK_APS_FRAME_COUNTER);
 
-  let nwkCounter = nonceToken.readUInt32LE(0);
-  let apsCounter = apsToken.readUInt32LE(0);
-  // MAC and NWK sequence numbers are rolling bytes used only for duplicate
-  // rejection, so a random start that increments per frame is sufficient.
+  // the token holds the block of NWK frame counters in use: like the adapter's firmware
+  // after a boot, continue at the start of the next block
+  let reservedBlock = nonceToken.readUInt32LE(0);
+  let nwkCounter = (reservedBlock + 1) * NONCE_COUNTER_BLOCK;
+  // MAC and NWK sequence numbers and the APS counter are rolling bytes used only
+  // for duplicate rejection, so a random start that increments per frame is
+  // sufficient. (The APS frame counter token is left alone: ViLocal sends no
+  // APS-secured frames.)
   let macSeqNo = (Math.random() * 0x100) & 0xff;
   let nwkSeqNo = (Math.random() * 0x100) & 0xff;
+  let apsCounter = (Math.random() * 0x100) & 0xff;
   let writes = Promise.resolve();
   // A sleepy end device only listens right after polling its parent, so a frame
   // for it has to be handed to that parent at the MAC layer (as the coordinator
@@ -228,9 +234,12 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
   const reported = new Map(); // frames already reported (retransmissions keep NWK source + sequence number)
   const capturing = Promise.withResolvers(); // resolved by the first captured packet
 
-  async function persist() {
-    nonceToken.writeUInt32LE(nwkCounter >>> 0, 0);
-    apsToken.writeUInt32LE(apsCounter >>> 0, 0);
+  // The token file holds the block of the NWK frame counters in use, as the
+  // firmware keeps it, so it is rewritten only once every 4096 frames. A restart
+  // continues at the next block: it may skip counters, never reuse one.
+  let reservation = Promise.resolve();
+  async function persist(block) {
+    nonceToken.writeUInt32LE(block, 0);
     const temp = `${stateFile}.tmp`;
     await writeFile(temp, serializeTokens(tokens).toString('hex'), { mode: 0o600 });
     await rename(temp, stateFile);
@@ -255,23 +264,31 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
   }
 
   // Build the next attempt of a command. Reserve a new NWK frame counter (and MAC /
-  // NWK sequence numbers) and persist the advanced counters before the frame is
-  // ever emitted, so an interrupted send can only skip a counter, never reuse one.
+  // NWK sequence numbers). The token file must hold the NWK frame counter's block
+  // before the frame is ever emitted, so an interrupted send can only skip a
+  // counter, never reuse one: if it does not yet, persist the block.
   async function buildAttempt(command, now) {
+    if (nwkCounter > MAX_COUNTER) {
+      throw new Error('active sniffing has used up the outgoing NWK frame counter.');
+    }
     const poll = parents.get(command.dst16.toString('hex'));
     const nextHop = poll?.parent ?? command.dst16; // routers and rx-on devices are addressed directly
-    const useNwk = nwkCounter;
-    nwkCounter = (nwkCounter + 1) >>> 0;
-    if (command.apsCounter === undefined) { // all attempts of a command share its APS counter
-      command.apsCounter = apsCounter & 0xff;
-      apsCounter = (apsCounter + 1) >>> 0;
-    }
+    const useNwk = nwkCounter++;
+    command.apsCounter ??= apsCounter = (apsCounter + 1) & 0xff; // all attempts of a command share its APS counter
     const useMacSeqNo = macSeqNo = (macSeqNo + 1) & 0xff;
     const useNwkSeqNo = nwkSeqNo = (nwkSeqNo + 1) & 0xff;
     const attempt = ++command.attempts;
-    const reserved = writes.then(persist);
-    writes = reserved.catch(() => {});
-    await reserved;
+    const block = Math.floor(useNwk / NONCE_COUNTER_BLOCK);
+    if (block > reservedBlock) {
+      reservedBlock = block;
+      reservation = writes.then(() => persist(block));
+      writes = reservation.catch(() => {
+        if (reservedBlock === block) { // not persisted, and no newer block either: the next frame persists again
+          reservedBlock = -1;
+        }
+      });
+    }
+    await reservation;
     const frame = buildFrame({
       identity, dst16: command.dst16, nextHop, zcl: command.zcl, cluster: command.cluster, profile: command.profile, networkKey: key,
       nwkCounter: useNwk, apsCounter: command.apsCounter, macSeqNo: useMacSeqNo, nwkSeqNo: useNwkSeqNo, destinationEndpoint: command.endpoint,

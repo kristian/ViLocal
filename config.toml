@@ -48,7 +48,7 @@ ember_zcl_seq_file = ".ember-zcl-seq"
 #
 # path to the adapter's token backup
 # token_file = "router_tokens_backup.nvm3"
-# where ViLocal keeps its state, updated with every command it sends (defaults to token_file, so the file
+# where ViLocal keeps its state, ahead of the counters it sends with (defaults to token_file, so the file
 # is always ready to restore to the adapter with `ember-router tokens --restore`). a separate state file
 # leaves token_file unchanged: once it exists, ViLocal resumes from it, never below token_file.
 # token_state_file = "router_tokens_backup.nvm3"

@@ -485,10 +485,12 @@ ember-router tokens -p "$ADAPTER" -o router_tokens_backup.nvm3
 Keep that file private — it contains the network key.
 
 > [!IMPORTANT]
-> The token backup holds the adapter's router identity, and with active sniffing ViLocal takes it over: it updates the file with every command it sends. Only one side may use this identity at a time, so **do not start Ember Router on this adapter while ViLocal uses it.** The adapter itself would not know about ViLocal's commands, and the network would ignore its messages. Hand the identity over whenever you switch:
+> The token backup holds the adapter's router identity, and with active sniffing ViLocal takes it over: it keeps the file ahead of the counters it sends with. Only one side may use this identity at a time, so **do not start Ember Router on this adapter while ViLocal uses it.** The adapter itself would not know about ViLocal's commands, and the network would ignore its messages. Hand the identity over whenever you switch:
 >
-> - **To Ember Router:** stop ViLocal and `ember-sniff`, then restore the file ViLocal kept up to date (the backup, or `token_state_file` if you set one) to the adapter with `ember-router tokens -p "$ADAPTER" --restore router_tokens_backup.nvm3`. The restore only accepts a backup of this adapter that is not older than the adapter's own state.
-> - **Back to active sniffing:** stop Ember Router, create a fresh backup with `ember-router tokens` as above, then start ViLocal again.
+> - **To Ember Router:** stop ViLocal and `ember-sniff`, then restore the file ViLocal kept up to date (the backup, or `token_state_file` if you set one) to the adapter with `ember-router tokens -p "$ADAPTER" --restore router_tokens_backup.nvm3`, **before** you start Ember Router. The restore only accepts a backup of this adapter that is not older than the adapter's own state.
+> - **Back to active sniffing:** stop Ember Router, create a fresh backup with `ember-router tokens` as above, then start ViLocal again. Take the fresh backup only if Ember Router ran since you restored the file. Otherwise keep the file as it is. If you are unsure, trying is safe: Ember Router 2.7.3 and later refuse to overwrite a file that is ahead of the adapter.
+>
+> Every message the adapter sends carries a number that must never repeat. ViLocal and the adapter both continue from the file, so as long as you follow these two steps, neither repeats a number. If you skip one, the network ignores the adapter's messages for a while, and the ViCare app can show the router offline for a few minutes.
 
 Configure ViLocal (in `local_config.toml` if present, or `config.toml`):
 
@@ -508,7 +510,7 @@ token_file = "router_tokens_backup.nvm3"
 # read_after_write = true
 ```
 
-- `token_file` is the backup you just created. ViLocal keeps it up to date with every command it sends, so a restart continues where ViLocal stopped and the file is always ready to hand back to Ember Router. To leave the backup itself unchanged, set `token_state_file` to a separate file; ViLocal then keeps its state there.
+- `token_file` is the backup you just created. ViLocal continues the adapter's frame counter from it the way the adapter does after a restart. The backup stores the counter in blocks of 4096, and every start continues at the next block, which ViLocal writes to the file before its first message. ViLocal therefore rewrites the file only once every 4096 messages and never reuses a counter, and the file is always ready to hand back to Ember Router. To leave the backup itself unchanged, set `token_state_file` to a separate file; ViLocal then keeps its state there.
 - `write_without_response` is optional and defaults to `false`.
   - **Default:** ViLocal writes the way the ViCare gateway does, and each thermostat confirms the write. The confirmation is addressed to the sniffing adapter, which cannot answer, so the network repeats it a few times after each write.
   - **`true`:** the thermostats do not confirm writes. A write then only shows in the read-back, the thermostat's own report or its display. A thermostat that rejects such a write may still report an error, which ViLocal logs.

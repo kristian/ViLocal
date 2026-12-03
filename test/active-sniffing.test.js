@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Buffer } from 'node:buffer';
@@ -80,7 +80,10 @@ test('buildFrame produces a valid NWK-secured setpoint frame that decrypts', () 
   assert.equal(zcl.attrs[0].value, 2000);
 });
 
-test('createActiveSniffer advances and persists the counter, never reusing one', async () => {
+// A token of 7266 continues at the NWK frame counter (7266 + 1) * 0x1000, as the firmware does after a boot.
+const START = (7266 + 1) * 0x1000; // 29765632
+
+test('createActiveSniffer continues the counter like the firmware and persists it, never reusing one', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'vilocal-'));
   const file = join(dir, 'tokens.nvm3');
   await writeFile(file, backupHex({ nonce: 7266, aps: 3 }));
@@ -90,18 +93,19 @@ test('createActiveSniffer advances and persists the counter, never reusing one',
   const first = await sniffer.build({ addr, payload: SETPOINT_ZCL, cluster: 0x0201 });
   const second = await sniffer.build({ addr, payload: SETPOINT_ZCL, cluster: 0x0201 });
 
-  assert.equal(first.nwkCounter, 7266);
-  assert.equal(second.nwkCounter, 7267);
+  assert.equal(first.nwkCounter, START);
+  assert.equal(second.nwkCounter, START + 1);
   pk(TEST_KEY);
-  assert.equal(parse(first.frame, 'wpan').zbee_nwk.sec.counter, 7266);
-  assert.equal(parse(second.frame, 'wpan').zbee_nwk.sec.counter, 7267);
+  assert.equal(parse(first.frame, 'wpan').zbee_nwk.sec.counter, START);
+  assert.equal(parse(second.frame, 'wpan').zbee_nwk.sec.counter, START + 1);
 
-  // the advanced counter is persisted back into the same file
-  const persisted = readIdentity(parseTokens(await readFile(file, 'utf8')));
-  assert.equal(persisted.src16.toString('hex'), 'aabb'); // identity untouched
+  // the block of the counters in use is persisted back into the same file
+  const persisted = parseTokens(await readFile(file, 'utf8'));
+  assert.equal(readIdentity(persisted).src16.toString('hex'), 'aabb'); // identity untouched
+  assert.equal(tokenData(persisted, NONCE).readUInt32LE(0), 7267);
   const reopened = await createActiveSniffer({ tokenFile: file, networkKey: TEST_KEY });
   const third = await reopened.build({ addr, payload: SETPOINT_ZCL, cluster: 0x0201 });
-  assert.ok(third.nwkCounter >= 7268, 'counter reused after restart');
+  assert.equal(third.nwkCounter, (7267 + 1) * 0x1000); // the next block: skipped counters, none reused
 });
 
 // --- next hop (parent of sleepy end devices) and capture trace ---
@@ -166,7 +170,7 @@ test('observe reports a MAC ACK with the frame MAC sequence number once, and onl
   const ack = seq => ({ type: 'WPAN_ACK', packet: { seq_no: seq } });
   assert.equal(sniffer.observe(ack((built.macSeqNo + 1) & 0xff), 1_100), undefined); // someone else's ACK
   assert.equal(sniffer.observe(ack(built.macSeqNo), 1_100),
-    `Active sniffing: frame with NWK frame counter 7266: captured a MAC ACK with its MAC sequence number ${built.macSeqNo} (next hop 0x5678 likely received it)`);
+    `Active sniffing: frame with NWK frame counter 29765632: captured a MAC ACK with its MAC sequence number ${built.macSeqNo} (next hop 0x5678 likely received it)`);
   assert.equal(sniffer.observe(ack(built.macSeqNo), 1_200), undefined); // already reported
 
   const late = await sniffer.build({ addr: CHILD_ADDR, payload: SETPOINT_ZCL, cluster: 0x0201 }, 10_000);
@@ -183,7 +187,7 @@ test('observe reports the parent relaying the frame to the device, matched by NW
   });
   assert.equal(sniffer.observe(relay((built.nwkSeqNo + 1) & 0xff), 5_000), undefined);
   assert.equal(sniffer.observe(relay(built.nwkSeqNo), 5_000),
-    'Active sniffing: frame with NWK frame counter 7266: relayed by 0x5678 to 0x1234 (the next hop accepted its network security)');
+    'Active sniffing: frame with NWK frame counter 29765632: relayed by 0x5678 to 0x1234 (the next hop accepted its network security)');
   assert.equal(sniffer.observe(relay(built.nwkSeqNo), 5_100), undefined);
 });
 
@@ -192,12 +196,12 @@ const toUs = (type, { macSrc = PARENT, macDst = US, src = CHILD, seqno = 7, ...n
   ({ type, packet: { seq_no: 3, src16: macSrc, dst16: macDst, zbee_nwk: { src, dst: US, seqno, ...nwk } } });
 
 test('observe reports frames addressed to this adapter after a send, and ignores traffic when nothing was sent', async () => {
-  const { sniffer } = await freshSniffer({ aps: 3 });
-  const apsAck = toUs('APS_ACK', { zbee_aps: { counter: 3 } });
-  assert.equal(sniffer.observe(apsAck, 0), undefined); // nothing submitted yet
-  await sniffer.build({ addr: CHILD_ADDR, payload: SETPOINT_ZCL, cluster: 0x0201 }, 1_000);
-  assert.equal(sniffer.observe(apsAck, 2_000),
-    'Active sniffing: frame with NWK frame counter 7266: captured APS_ACK from 0x1234 addressed to this adapter 0xbbaa: APS counter 3 (MAC 0x5678 -> 0xbbaa)');
+  const { sniffer } = await freshSniffer();
+  const apsAck = counter => toUs('APS_ACK', { zbee_aps: { counter } });
+  assert.equal(sniffer.observe(apsAck(3), 0), undefined); // nothing submitted yet
+  const { apsCounter } = await sniffer.build({ addr: CHILD_ADDR, payload: SETPOINT_ZCL, cluster: 0x0201 }, 1_000);
+  assert.equal(sniffer.observe(apsAck(apsCounter), 2_000),
+    `Active sniffing: frame with NWK frame counter 29765632: captured APS_ACK from 0x1234 addressed to this adapter 0xbbaa: APS counter ${apsCounter} (MAC 0x5678 -> 0xbbaa)`);
   assert.equal(sniffer.observe(toUs('APS_ACK', { seqno: 8 }), 1_000 + 61_000), undefined); // trace window over
 });
 
@@ -208,7 +212,7 @@ test('observe decodes the Write Attributes Response status and matches it by ZCL
     seqno, zbee_aps: { counter: 9, zbee_zcl: { cmd: { tsn, id: Buffer.from([0x04]) }, status: Buffer.from([status]) } }
   });
   assert.equal(sniffer.observe(writeRsp(0x00, 0x42, 10), 2_000),
-    'Active sniffing: frame with NWK frame counter 7266: captured ZCL_CMD_WRITE_ATTR_RSP from 0x1234 addressed to this adapter 0xbbaa: write status 0x00 (SUCCESS), ZCL sequence number 66 (MAC 0x5678 -> 0xbbaa)');
+    'Active sniffing: frame with NWK frame counter 29765632: captured ZCL_CMD_WRITE_ATTR_RSP from 0x1234 addressed to this adapter 0xbbaa: write status 0x00 (SUCCESS), ZCL sequence number 66 (MAC 0x5678 -> 0xbbaa)');
   assert.equal(sniffer.observe(writeRsp(0x88, 0x43, 11), 2_000), // not our sequence number: reported without a frame label
     'Active sniffing: captured ZCL_CMD_WRITE_ATTR_RSP from 0x1234 addressed to this adapter 0xbbaa: write status 0x88 (READ_ONLY), ZCL sequence number 67 (MAC 0x5678 -> 0xbbaa)');
 });
@@ -218,7 +222,7 @@ test('observe decodes a Network Status for the destination of a sent frame', asy
   await sniffer.build({ addr: CHILD_ADDR, payload: SETPOINT_ZCL, cluster: 0x0201 }, 1_000);
   const status = toUs('NWK_CMD_NWK_STATUS', { src: PARENT, cmd: { id: Buffer.from([0x03]), status: Buffer.from([0x06]), route: { dest: CHILD } } });
   assert.equal(sniffer.observe(status, 9_000),
-    'Active sniffing: frame with NWK frame counter 7266: captured NWK_CMD_NWK_STATUS from 0x5678 addressed to this adapter 0xbbaa: network status 0x06 (indirect transaction expiry) for 0x1234 (MAC 0x5678 -> 0xbbaa)');
+    'Active sniffing: frame with NWK frame counter 29765632: captured NWK_CMD_NWK_STATUS from 0x5678 addressed to this adapter 0xbbaa: network status 0x06 (indirect transaction expiry) for 0x1234 (MAC 0x5678 -> 0xbbaa)');
 });
 
 test('observe decodes replies as zbtk actually parses them from the capture', async () => {
@@ -232,7 +236,7 @@ test('observe decodes replies as zbtk actually parses them from the capture', as
     networkKey: TEST_KEY, nwkCounter: 5, apsCounter: 9, macSeqNo: 1, nwkSeqNo: 2
   }), 'wpan');
   assert.equal(sniffer.observe({ packet: writeRsp, type: getPacketType(writeRsp) }, 2_000),
-    'Active sniffing: frame with NWK frame counter 7266: captured ZCL_CMD_WRITE_ATTR_RSP from 0x1234 addressed to this adapter 0xbbaa: write status 0x00 (SUCCESS), ZCL sequence number 66 (MAC 0x1234 -> 0xbbaa)');
+    'Active sniffing: frame with NWK frame counter 29765632: captured ZCL_CMD_WRITE_ATTR_RSP from 0x1234 addressed to this adapter 0xbbaa: write status 0x00 (SUCCESS), ZCL sequence number 66 (MAC 0x1234 -> 0xbbaa)');
 
   // a NWK-secured Network Status command (indirect transaction expiry for the device)
   const nwkStatus = parse(serialize({ ...writeRsp, zbee_nwk: {
@@ -240,7 +244,7 @@ test('observe decodes replies as zbtk actually parses them from the capture', as
     cmd: { id: Buffer.from([0x03]), status: Buffer.from([0x06]), route: { dest: CHILD } }
   } }, 'wpan', { networkKey: TEST_KEY }), 'wpan');
   assert.match(sniffer.observe({ packet: nwkStatus, type: getPacketType(nwkStatus) }, 2_000),
-    /NWK frame counter 7266: captured NWK_CMD_NWK_STATUS from 0x1234 addressed to this adapter 0xbbaa: network status 0x06 \(indirect transaction expiry\) for 0x1234/);
+    /NWK frame counter 29765632: captured NWK_CMD_NWK_STATUS from 0x1234 addressed to this adapter 0xbbaa: network status 0x06 \(indirect transaction expiry\) for 0x1234/);
 });
 
 test('observe reports a frame addressed to this adapter once, however often it is retransmitted or relayed', async () => {
@@ -261,7 +265,7 @@ test('observe reports the destination\'s first poll after the next hop acknowled
   assert.equal(sniffer.observe(poll, 1_010), undefined); // before the parent acknowledged it, the frame cannot be pending yet
   sniffer.observe({ type: 'WPAN_ACK', packet: { seq_no: built.macSeqNo } }, 1_050);
   assert.equal(sniffer.observe(poll, 3_500),
-    'Active sniffing: frame with NWK frame counter 7266: 0x1234 polled 0x5678 2.5 s after it was built');
+    'Active sniffing: frame with NWK frame counter 29765632: 0x1234 polled 0x5678 2.5 s after it was built');
   assert.equal(sniffer.observe(poll, 4_500), undefined); // only the first poll
 });
 
@@ -274,9 +278,9 @@ test('polls are attributed to queued frames oldest first, as the parent delivers
     sniffer.observe({ type: 'WPAN_ACK', packet: { seq_no: built.macSeqNo } }, at + 10);
     frames.push(built);
   }
-  assert.match(sniffer.observe(poll, 3_100), /NWK frame counter 7266: 0x1234 polled/);
-  assert.match(sniffer.observe(poll, 3_150), /NWK frame counter 7267: 0x1234 polled/);
-  assert.match(sniffer.observe(poll, 3_200), /NWK frame counter 7268: 0x1234 polled/);
+  assert.match(sniffer.observe(poll, 3_100), /NWK frame counter 29765632: 0x1234 polled/);
+  assert.match(sniffer.observe(poll, 3_150), /NWK frame counter 29765633: 0x1234 polled/);
+  assert.match(sniffer.observe(poll, 3_200), /NWK frame counter 29765634: 0x1234 polled/);
   assert.equal(frames.length, 3);
 });
 
@@ -334,7 +338,7 @@ test('an indirect transaction expiry resends with a new NWK frame counter, the s
   const newParent = Buffer.from([0xbc, 0x9a]);
   sniffer.observe({ ...poll, packet: { ...poll.packet, dst16: newParent } }); // the device moved to another parent meanwhile
 
-  assert.match(sniffer.observe(nwkStatus(0x06)), /NWK frame counter 7266: captured NWK_CMD_NWK_STATUS .*network status 0x06 \(indirect transaction expiry\) for 0x1234/);
+  assert.match(sniffer.observe(nwkStatus(0x06)), /NWK frame counter 29765632: captured NWK_CMD_NWK_STATUS .*network status 0x06 \(indirect transaction expiry\) for 0x1234/);
   await until(() => sent.length === 2, 'the resend');
   const second = sent[1];
   assert.equal(second.attempt, 2);
@@ -352,10 +356,9 @@ test('an indirect transaction expiry resends with a new NWK frame counter, the s
   assert.notEqual(b.seq_no, a.seq_no);
   assert.notEqual(b.zbee_nwk.seqno, a.zbee_nwk.seqno);
 
-  // both NWK frame counters are persisted, the APS counter only advanced once
+  // the token file holds the block of both NWK frame counters, so a restart continues after them
   const backup = parseTokens(await readFile(file, 'utf8'));
-  assert.equal(tokenData(backup, NONCE).readUInt32LE(0), 7268);
-  assert.equal(tokenData(backup, APS).readUInt32LE(0), 4);
+  assert.equal(tokenData(backup, NONCE).readUInt32LE(0), Math.floor(second.nwkCounter / 0x1000));
   sniffer.observe(relayOf(second)); // settle
 });
 
@@ -377,7 +380,7 @@ test('without a relay or reply a send is resent after the delivery timeout, and 
   await until(() => logs.some(line => line.includes('giving up')), 'giving up');
   await sleep(100);
   assert.equal(sent.length, 3);
-  assert.deepEqual(sent.map(info => info.nwkCounter), [7266, 7267, 7268]);
+  assert.deepEqual(sent.map(info => info.nwkCounter), [START, START + 1, START + 2]);
   assert.equal(new Set(sent.map(info => info.apsCounter)).size, 1);
   assert.deepEqual(logs, [
     'Active sniffing: resending 0x0201/0x0012 for the test device (attempt 2 of 3) after no relay or reply within 0.03 s',
@@ -385,7 +388,7 @@ test('without a relay or reply a send is resent after the delivery timeout, and 
     'Active sniffing: giving up on 0x0201/0x0012 for the test device after 3 attempts (no relay or reply within 0.03 s)'
   ]);
   const backup = parseTokens(await readFile(file, 'utf8'));
-  assert.equal(tokenData(backup, NONCE).readUInt32LE(0), 7269);
+  assert.equal(tokenData(backup, NONCE).readUInt32LE(0), 7267);
 });
 
 test('a newer write of the same attribute supersedes a pending one, so an older value is never resent over it', async () => {
@@ -424,7 +427,7 @@ test('a MAC ACK settles a frame sent straight to its destination, not one handed
   const direct = await sendingSniffer({ deliveryTimeoutMs: 30 });
   const first = await direct.sniffer.send(SEND); // no poll captured: sent straight to the device
   assert.equal(direct.sniffer.observe({ type: 'WPAN_ACK', packet: { seq_no: first.macSeqNo } }),
-    `Active sniffing: frame with NWK frame counter 7266: captured a MAC ACK with its MAC sequence number ${first.macSeqNo} (destination 0x1234 likely received it)`);
+    `Active sniffing: frame with NWK frame counter 29765632: captured a MAC ACK with its MAC sequence number ${first.macSeqNo} (destination 0x1234 likely received it)`);
   await sleep(100);
   assert.equal(direct.sent.length, 1);
 
@@ -559,7 +562,7 @@ test('observe decodes a Default Response for a sent frame and settles it', async
     zbee_aps: { counter: 9, zbee_zcl: { cmd: { tsn: 0x42, id: Buffer.from([0x0b]), id_rsp: Buffer.from([0x05]) }, status: Buffer.from([0x82]) } }
   });
   assert.equal(sniffer.observe(defaultRsp),
-    'Active sniffing: frame with NWK frame counter 7266: captured ZCL_CMD_DEFAULT_RSP from 0x1234 addressed to this adapter 0xbbaa: default response status 0x82 (UNSUP_GENERAL_COMMAND) to ZCL command 0x05, ZCL sequence number 66 (MAC 0x5678 -> 0xbbaa)');
+    'Active sniffing: frame with NWK frame counter 29765632: captured ZCL_CMD_DEFAULT_RSP from 0x1234 addressed to this adapter 0xbbaa: default response status 0x82 (UNSUP_GENERAL_COMMAND) to ZCL command 0x05, ZCL sequence number 66 (MAC 0x5678 -> 0xbbaa)');
   await sleep(100);
   assert.equal(sent.length, 1); // the device answered: no resend
 });
@@ -589,14 +592,14 @@ test('a delivered write is read back once, through the same parent; the read res
   const read = sent[1];
   assert.equal(read.label, 'read-back of 0x0201/0x0012 for the test device');
   assert.equal(read.nextHop.toString('hex'), PARENT.toString('hex'));
-  assert.equal(read.apsCounter, write.apsCounter + 1); // a command of its own
+  assert.equal(read.apsCounter, (write.apsCounter + 1) & 0xff); // a command of its own
   pk(TEST_KEY);
   const aps = parse(read.frame, 'wpan').zbee_nwk.zbee_aps;
   assert.deepEqual([aps.cluster.toString('hex'), aps.dst, aps.fc.ack_req, aps.zbee_zcl.cmd.id[0], aps.zbee_zcl.cmd.tsn, aps.zbee_zcl.attrs[0].id.toString('hex')],
     ['0102', 1, true, 0x00, 0x43, '1200']);
 
   assert.equal(sniffer.observe(readRsp(0x43, [{ id: Buffer.from([0x12, 0x00]), status: Buffer.from([0x00]), value: 2000 }])),
-    'Active sniffing: frame with NWK frame counter 7267: captured ZCL_CMD_READ_ATTR_RSP from 0x1234 addressed to this adapter 0xbbaa: read 0x0012 = 2000, ZCL sequence number 67 (MAC 0x5678 -> 0xbbaa)');
+    'Active sniffing: frame with NWK frame counter 29765633: captured ZCL_CMD_READ_ATTR_RSP from 0x1234 addressed to this adapter 0xbbaa: read 0x0012 = 2000, ZCL sequence number 67 (MAC 0x5678 -> 0xbbaa)');
   await sleep(100);
   assert.equal(sent.length, 2); // both settled: no resend, no second read
   assert.equal(reads, 1);
@@ -641,13 +644,14 @@ test('observe decodes a Read Attributes Response as zbtk parses it, including fa
     networkKey: TEST_KEY, nwkCounter: 5, apsCounter: 9, macSeqNo: 1, nwkSeqNo: 2
   }), 'wpan');
   assert.equal(sniffer.observe({ packet: readRsp, type: getPacketType(readRsp) }, 2_000),
-    'Active sniffing: frame with NWK frame counter 7266: captured ZCL_CMD_READ_ATTR_RSP from 0x1234 addressed to this adapter 0xbbaa: read 0x0012 = 2000, 0x4003 status 0x86 (UNSUPPORTED_ATTRIBUTE), ZCL sequence number 67 (MAC 0x1234 -> 0xbbaa)');
+    'Active sniffing: frame with NWK frame counter 29765632: captured ZCL_CMD_READ_ATTR_RSP from 0x1234 addressed to this adapter 0xbbaa: read 0x0012 = 2000, 0x4003 status 0x86 (UNSUPPORTED_ATTRIBUTE), ZCL sequence number 67 (MAC 0x1234 -> 0xbbaa)');
 });
 
 test('concurrent builds never share a frame counter or sequence number', async () => {
-  const { sniffer } = await freshSniffer({ nonce: 0 }); // zero-initialized counter (offline fixture only)
+  // a zero-initialized token (offline fixture only): like the firmware, the first counter is the next block's
+  const { sniffer } = await freshSniffer({ nonce: 0 });
   const built = await Promise.all([1, 2, 3].map(() => sniffer.build({ addr: CHILD_ADDR, payload: SETPOINT_ZCL, cluster: 0x0201 })));
-  assert.deepEqual(built.map(b => b.nwkCounter), [0, 1, 2]);
+  assert.deepEqual(built.map(b => b.nwkCounter), [0x1000, 0x1001, 0x1002]);
   assert.equal(new Set(built.map(b => b.macSeqNo)).size, 3);
   assert.equal(new Set(built.map(b => b.nwkSeqNo)).size, 3);
   pk(TEST_KEY);
@@ -659,15 +663,44 @@ test('concurrent builds never share a frame counter or sequence number', async (
   }
 });
 
-test('a restart resumes exactly at the next unused counter persisted in the token backup', async () => {
+test('the token backup holds the block of the counters in use, so it is written once per 4096 frames, and a restart continues at the next block', async () => {
   const { file, sniffer } = await freshSniffer({ nonce: 7266, aps: 3 });
   await sniffer.build({ addr: CHILD_ADDR, payload: SETPOINT_ZCL, cluster: 0x0201 });
-  await sniffer.build({ addr: CHILD_ADDR, payload: SETPOINT_ZCL, cluster: 0x0201 });
   const backup = parseTokens(await readFile(file, 'utf8'));
-  assert.equal(tokenData(backup, NONCE).readUInt32LE(0), 7268);
-  assert.equal(tokenData(backup, APS).readUInt32LE(0), 5);
+  assert.equal(tokenData(backup, NONCE).readUInt32LE(0), 7267);
+  assert.equal(tokenData(backup, APS).readUInt32LE(0), 3); // untouched: no APS-secured frames
+  await sniffer.build({ addr: CHILD_ADDR, payload: SETPOINT_ZCL, cluster: 0x0201 });
+  assert.equal(await readFile(file, 'utf8'), serializeTokens(backup).toString('hex')); // within the block
   const restarted = await createActiveSniffer({ tokenFile: file, networkKey: TEST_KEY });
-  assert.equal((await restarted.build({ addr: CHILD_ADDR, payload: SETPOINT_ZCL, cluster: 0x0201 })).nwkCounter, 7268);
+  const next = await restarted.build({ addr: CHILD_ADDR, payload: SETPOINT_ZCL, cluster: 0x0201 });
+  assert.equal(next.nwkCounter, (7267 + 1) * 0x1000); // skipped, never reused
+});
+
+test('once a block is used up, the next one is persisted before the frame is built, and the counter never wraps', async () => {
+  const { file, sniffer } = await freshSniffer({ nonce: 7266 });
+  const persisted = async () => tokenData(parseTokens(await readFile(file, 'utf8')), NONCE).readUInt32LE(0);
+  const build = () => sniffer.build({ addr: CHILD_ADDR, payload: SETPOINT_ZCL, cluster: 0x0201 });
+  for (let i = 0; i < 0x1000; i++) {
+    await build();
+  }
+  assert.equal(await persisted(), 7267);
+  assert.equal((await build()).nwkCounter, (7267 + 1) * 0x1000);
+  assert.equal(await persisted(), 7268);
+
+  const { sniffer: last } = await freshSniffer({ nonce: 0xfffff }); // the next block would start at 2^32
+  await assert.rejects(last.build({ addr: CHILD_ADDR, payload: SETPOINT_ZCL, cluster: 0x0201 }), /used up the outgoing NWK frame counter/);
+});
+
+test('counters that could not be reserved are never used, and the next frame reserves again', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'vilocal-'));
+  const tokenFile = join(dir, 'tokens.nvm3'), stateDir = join(dir, 'state'), stateFile = join(stateDir, 'state.nvm3');
+  await writeFile(tokenFile, backupHex({ nonce: 7266, aps: 3 }));
+  const sniffer = await createActiveSniffer({ tokenFile, stateFile, networkKey: TEST_KEY });
+  const build = () => sniffer.build({ addr: CHILD_ADDR, payload: SETPOINT_ZCL, cluster: 0x0201 });
+  await assert.rejects(build(), { code: 'ENOENT' }); // the state file's directory is missing: nothing is built
+  await mkdir(stateDir);
+  assert.equal((await build()).nwkCounter, START + 1);
+  assert.equal(tokenData(parseTokens(await readFile(stateFile, 'utf8')), NONCE).readUInt32LE(0), 7267);
 });
 
 test('with a separate token_state_file, a restart resumes from it, never below token_file, which stays unchanged', async () => {
@@ -678,18 +711,18 @@ test('with a separate token_state_file, a restart resumes from it, never below t
   const build = sniffer => sniffer.build({ addr: CHILD_ADDR, payload: SETPOINT_ZCL, cluster: 0x0201 });
 
   const fresh = await open(); // no state file yet: seeded from token_file
-  assert.deepEqual([await build(fresh), await build(fresh)].map(b => [b.nwkCounter, b.apsCounter]), [[7266, 3], [7267, 4]]);
+  assert.deepEqual([await build(fresh), await build(fresh)].map(b => b.nwkCounter), [START, START + 1]);
   assert.equal(await readFile(tokenFile, 'utf8'), backupHex({ nonce: 7266, aps: 3 }));
 
-  const restarted = await build(await open());
-  assert.deepEqual([restarted.nwkCounter, restarted.apsCounter], [7268, 5]);
+  const restarted = await build(await open()); // after the block the first build persisted
+  assert.equal(restarted.nwkCounter, (7267 + 1) * 0x1000);
 
   // a token_file ahead of the state file (e.g. a newer backup) is never rolled back
-  await writeFile(tokenFile, backupHex({ nonce: 9000, aps: 50 }));
+  await writeFile(tokenFile, backupHex({ nonce: 90000, aps: 5000 }));
   const ahead = await build(await open());
-  assert.deepEqual([ahead.nwkCounter, ahead.apsCounter], [9000, 50]);
+  assert.equal(ahead.nwkCounter, (90000 + 1) * 0x1000);
   const persisted = parseTokens(await readFile(stateFile, 'utf8'));
-  assert.equal(tokenData(persisted, NONCE).readUInt32LE(0), 9001);
+  assert.deepEqual([tokenData(persisted, NONCE).readUInt32LE(0), tokenData(persisted, APS).readUInt32LE(0)], [90001, 5000]);
 });
 
 test('a token_state_file of another adapter is refused', async () => {
