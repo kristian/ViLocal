@@ -347,7 +347,7 @@ Active sniffing starts from the same set-up: pair the adapter as a router once w
 
 #### Set Up Ember Router
 
-The examples use Ember Router 2.4.2 or later. `--answer-coordinator-requests` answers Basic attribute reads, Basic Power Source Configure Reporting, and Identify requests while the router session is open. The install-code and link-key commands below require `zbtk` on your `PATH`. You can install it with `sudo npm install -g zbtk` as shown in the capture setup.
+The examples use Ember Router 2.7.2 or later. `--answer-coordinator-requests` answers Basic attribute reads, Basic Power Source Configure Reporting, and Identify requests while the router session is open. The install-code and link-key commands below require `zbtk` on your `PATH`. You can install it with `sudo npm install -g zbtk` as shown in the capture setup.
 
 Pass the manufacturer code used during pairing when resuming the router. The writing adapter needs EmberZNet coordinator (NCP) firmware so Ember Router can operate it as a Zigbee router. For a shared setup, pair the adapter you will also use for sniffing. Stop any process using that adapter before pairing. If it already has saved router membership on the target network, skip to the optional check in step 5.
 
@@ -371,7 +371,7 @@ Replace `ADAPTER` with your adapter's TCP address or serial port. Run the follow
    LINK_KEY=$(zbtk ic link "$INSTALL_CODE")
    ```
 
-3. For a fresh setup, reset the adapter and copy the EUI64 shown in the terminal without its `0x` prefix. `reset --yes` erases saved network membership and NVM3 tokens.
+3. For a fresh setup, reset the adapter and copy the EUI64 it prints. `reset --yes` erases saved network membership and NVM3 tokens.
 
    ```bash
    ember-router reset -p "$ADAPTER" --yes
@@ -382,13 +382,13 @@ Replace `ADAPTER` with your adapter's TCP address or serial port. Run the follow
 5. When the app asks you to press the pairing button, start the join using the derived link key.
 
    ```bash
-   ember-router join -v -p "$ADAPTER" -l "$LINK_KEY" \
+   ember-router join -p "$ADAPTER" -l "$LINK_KEY" \
      -m UBISYS_TECHNOLOGIES_GMBH --answer-interview
    ```
 
    The join command can exit before ViCare finishes adding the repeater. Wait for the app to complete setup before using the adapter again.
 
-   **Optional check:** Run `ember-router -p "$ADAPTER" -m UBISYS_TECHNOLOGIES_GMBH --answer-coordinator-requests` to confirm it resumes the saved network. Stop it with Ctrl+C after it reports the resumed network so the launcher can open its own `ember-router write` session.
+   **Optional check:** Run `ember-router -p "$ADAPTER" -m UBISYS_TECHNOLOGIES_GMBH --answer-coordinator-requests --log-level info` to confirm it resumes the saved network. Stop it with Ctrl+C after it reports the resumed network so the launcher can open its own `ember-router write` session.
 
 #### Configure ViLocal
 
@@ -474,12 +474,12 @@ Restart ViLocal to republish the Home Assistant discovery configuration. Capture
 
 Active sniffing lets **one** adapter capture and send at the same time, without switching modes or re-joining the network. ViLocal passes each command to `ember-sniff`, which sends it while it keeps capturing, so capture and state updates continue throughout.
 
-ViLocal sends as the adapter itself, using the router identity stored in the adapter's **token backup**; it never poses as Vitoconnect or any other device. This needs Ember Router 2.6.2 or later (for the `tokens` command) and `ember-sniff` 1.6 or later.
+ViLocal sends as the adapter itself, using the router identity stored in the adapter's **token backup**; it never poses as Vitoconnect or any other device. This needs Ember Router 2.7.2 or later (for the `tokens` command) and `ember-sniff` 1.6 or later.
 
 The adapter must already be a joined router on the ViCare network — pair it exactly as in [Set Up Ember Router](#set-up-ember-router) above. Then, with the adapter idle (not being sniffed or driven), back up its tokens:
 
 ```bash
-ember-router tokens -p "$ADAPTER" -o router_tokens_backup.nvm3 --log-level info
+ember-router tokens -p "$ADAPTER" -o router_tokens_backup.nvm3
 ```
 
 Keep that file private — it contains the network key.
@@ -487,7 +487,7 @@ Keep that file private — it contains the network key.
 > [!IMPORTANT]
 > The token backup holds the adapter's router identity, and with active sniffing ViLocal takes it over: it updates the file with every command it sends. Only one side may use this identity at a time, so **do not start Ember Router on this adapter while ViLocal uses it.** The adapter itself would not know about ViLocal's commands, and the network would ignore its messages. Hand the identity over whenever you switch:
 >
-> - **To Ember Router:** stop ViLocal and `ember-sniff`, then restore the file ViLocal kept up to date (the backup, or `token_state_file` if you set one) to the adapter with `ember-router tokens -p "$ADAPTER" --restore router_tokens_backup.nvm3 --log-level info`. The restore only accepts a backup of this adapter that is not older than the adapter's own state.
+> - **To Ember Router:** stop ViLocal and `ember-sniff`, then restore the file ViLocal kept up to date (the backup, or `token_state_file` if you set one) to the adapter with `ember-router tokens -p "$ADAPTER" --restore router_tokens_backup.nvm3`. The restore only accepts a backup of this adapter that is not older than the adapter's own state.
 > - **Back to active sniffing:** stop Ember Router, create a fresh backup with `ember-router tokens` as above, then start ViLocal again.
 
 Configure ViLocal (in `local_config.toml` if present, or `config.toml`):

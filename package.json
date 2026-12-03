@@ -50,7 +50,7 @@
   "license": "Apache-2.0",
   "dependencies": {
     "buffer-to-str": "^1.0.0",
-    "ember-router": "^2.6.2",
+    "ember-router": "^2.7.2",
     "mqtt": "^5.16.1",
     "smol-toml": "^1.9.1",
     "zbtk": "^3.2.1"
