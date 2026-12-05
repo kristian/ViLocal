@@ -33,7 +33,7 @@ import { formatDeviceKey, parseDeviceKey } from './device-key.js';
 import { resolveLanguage, translations } from './localization.js';
 import { monitorValvePositions, valvePositionTemplates, valvePositionTopics } from './valve-positions.js';
 import packageJson from './package.json' with { type: 'json' };
-const defaultMfgCode = 0x1221; // Viessmann Elektronik GmbH
+const VIESSMANN_MFG_CODE = 0x1221; // Viessmann Elektronik GmbH, for its manufacturer-specific attributes (the adapter is paired as Ubisys)
 
 // zbtk uses console.log for capture diagnostics. Reserve stdout for pass-through commands.
 console.log = console.info = console.debug = console.error;
@@ -594,7 +594,7 @@ function resolveWriteValue(clusterId, attrId, message) {
     if (typeof value.value !== 'boolean') {
       throw new Error('External Window Open requires a boolean value.');
     }
-    return { value, mfgCode: defaultMfgCode };
+    return { value, mfgCode: VIESSMANN_MFG_CODE };
   } else if (clusterId === 0x0204 && attrId === 0x0001) { // Thermostat User Interface Configuration / Keypad Lockout
     const value = JSON.parse(message.payload);
     if (value !== 0 && value !== 1) {
@@ -602,7 +602,7 @@ function resolveWriteValue(clusterId, attrId, message) {
     }
     return { value };
   } else if (clusterId === 0x0008 && attrId === 0x4010 && message.endpoint !== undefined) { // Viessmann Level Control / Requested Output
-    return { value: { type: 0x20, value: JSON.parse(message.payload) }, mfgCode: defaultMfgCode };
+    return { value: { type: 0x20, value: JSON.parse(message.payload) }, mfgCode: VIESSMANN_MFG_CODE };
   }
   return undefined;
 }
@@ -726,7 +726,7 @@ if (passThrough) {
       const formattedEui = formatEui(device.eui);
       try {
         const { payload, confirm } = attributeCommand('read', 0x0201, 0x4003, await nextZclSeqNo(), undefined,
-          { mfgCode: defaultMfgCode });
+          { mfgCode: VIESSMANN_MFG_CODE });
         await sendZcl({
           addr: findDeviceAddr(device.eui, /* reverse=*/true),
           clusterId: 0x0201,
@@ -792,10 +792,12 @@ if (passThrough) {
 const formatAttrBuffer = buffer => bufferFormat(buffer, config.buffer_format ?? 'hex');
 async function pubAttr(eui, cluster, attr, value, endpoint) {
   const formattedValue = Buffer.isBuffer(value) ? formatAttrBuffer(reverseEndian(value)) : value;
-  const topic = `${mqttTopic}/${formatDeviceKey(formatEui(eui), endpoint)}/${cluster.toLowerCase()}/${attr.toLowerCase()}`;
+  const deviceKey = formatDeviceKey(formatEui(eui), endpoint), topic = `${mqttTopic}/${deviceKey}/${cluster.toLowerCase()}/${attr.toLowerCase()}`;
   await mqttClient.publishAsync(topic, Buffer.isBuffer(formattedValue) ? formattedValue : String(formattedValue),
     { retain: config.retain_state ?? false });
-  await valvePositions.update(topic, value);
+
+  // update the valve position if applicable (valvePositions.update will check if the attribute actually corresponds to a valve update or not)
+  cluster.toLowerCase() === '0x0201' && await valvePositions.update(deviceKey, Number(attr), value);
 }
 
 if (routerRequests && router) {
@@ -868,7 +870,7 @@ capEmitter.on('attribute', async function(attr, context) {
     case 0x0201: // Thermostat
       type = TYPE_THERMOSTAT;
       // ZBTK publishes the raw attribute after this event. The range update runs on its async queue.
-      valvePositions.update(`${mqttTopic}/${formatEui(eui)}/0x0201/${toHex(attr.id)}`, attr.value);
+      valvePositions.update(formatEui(eui), attr.id.readUInt16BE(0), attr.value);
       break;
     case 0x0402: case 0x0405: // Temperature Measurement / Relative Humidity
       type = TYPE_CLIMATE_SENSOR;

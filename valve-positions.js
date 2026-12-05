@@ -258,14 +258,13 @@ export async function monitorValvePositions(mqttClient, mqttTopic, retainState =
   }
 
   return {
-    update(topic, value, observedAt = Date.now()) {
-      const position = topic.endsWith(`/${valvePositionTopics.actual}`) ? 'actual'
-        : topic.endsWith(`/${valvePositionTopics.target}`) ? 'target' : undefined;
+    update(deviceKey, attrId, value, observedAt = Date.now()) {
+      const position = { 0x4008: 'actual', 0x4009: 'target' }[attrId]; // of the Thermostat cluster
       if (!position || !isMotorPosition(value) || ignoredPositions.includes(value)) {
         return;
       }
 
-      const deviceTopic = topic.slice(0, -valvePositionTopics[position].length - 1);
+      const deviceTopic = `${mqttTopic}/${deviceKey}`, topic = `${deviceTopic}/${valvePositionTopics[position]}`;
       latestReadings.set(topic, value);
       return enqueue(async () => {
         const previous = positions.get(deviceTopic);
