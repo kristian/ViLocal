@@ -135,7 +135,8 @@ const mqttConnected = async () => {
 await mqttConnected(); // set ViLocal online
 mqttClient.on('connect', mqttConnected);
 
-const knownDevices = new Map(); // hex EUI -> { eui, type, unpublished }, unpublished: true if not published to discovery
+const knownDevices = new Map(); // device key -> { eui, type, unpublished }, unpublished: true if not published to discovery
+const discoveryTopic = deviceKey => `${config.mqtt?.device_discovery_prefix ?? 'homeassistant'}/device/vilocal_${deviceKey}/config`;
 /**
  * Publish a device to Home Assistant's MQTT discovery service.
  *
@@ -187,7 +188,7 @@ async function publishDevice(eui, type, id, options) {
   const name = options?.name ?? (type === TYPE_FLOOR_HEATING_VALVE ? `${genericName} ${endpoint}` : genericName);
 
   // add device to the known devices list
-  knownDevices.set(hexEui, { eui, type });
+  knownDevices.set(formattedDeviceKey, { eui, type });
 
   function discoveryComponent(suffix, platform, options) {
     if (options === undefined) {
@@ -531,7 +532,7 @@ async function publishDevice(eui, type, id, options) {
 
   // publish to device discovery topic, see: https://www.home-assistant.io/integrations/mqtt/#discovery-messages
   // config messages are retained, see: https://www.home-assistant.io/integrations/mqtt/#using-retained-config-messages
-  await mqttClient.publishAsync(`${config.mqtt?.device_discovery_prefix ?? 'homeassistant'}/device/vilocal_${formattedDeviceKey}/config`,
+  await mqttClient.publishAsync(discoveryTopic(formattedDeviceKey),
     JSON.stringify(discovery), { retain: true });
 }
 
@@ -827,7 +828,7 @@ const capEmitter = await processCap(config.named_pipe ?? stdin, {
           case clusterId === 0x0008: // Level Control
           // keep the floor heating controller's endpoint 1 temperature reports on its bare EUI.
           case clusterId === 0x0201 && attrId === 0x0000 && (write || endpoint !== 1) &&
-              configDevices.get(formatEui(eui))?.type === TYPE_FLOOR_HEATING_CONTROLLER: {
+              knownDevices.get(formatEui(eui))?.type === TYPE_FLOOR_HEATING_CONTROLLER: {
             const deviceKey = formatDeviceKey(formatEui(eui), endpoint);
             return `${mqttTopic}/${deviceKey}/${toHex(cluster)}/${toHex(attr.id).toLowerCase()}`;
           }
@@ -846,7 +847,7 @@ capEmitter.on('end', async () => {
   await mqttClient.end();
 });
 capEmitter.on('attribute', async function(attr, context) {
-  const { eui, cluster } = context;
+  const { eui, cluster, packet, write } = context;
   if (!eui || !cluster || !attr.id) {
     return;
   }
@@ -861,19 +862,34 @@ capEmitter.on('attribute', async function(attr, context) {
     case 0x0402: case 0x0405: // Temperature Measurement / Relative Humidity
       type = TYPE_CLIMATE_SENSOR;
       break;
+    case 0x0008: // Level Control, of a floor heating valve
+      type = TYPE_FLOOR_HEATING_VALVE;
+      break;
     default:
       return; // ignore any other clusters, such as Diagnostics, etc.
   }
 
-  const hexEui = eui.toString('hex');
-  if (!knownDevices.has(hexEui)) {
-    console.warn(`Received attributes from unknown ${type.replaceAll('_', ' ')} with serial number "${formatEui(eui)}". Consider adding it to the "${ configFile }" file to provide a better device discovery record. Device will ${ (config.publish_unknown_devices ?? true) ? 'be published using generic information' : 'not be published, as "publish_unknown_devices" is set to "false"' }.`);
+  // a floor heating controller reports its valves' attributes on their endpoints, its own (e.g. the supply temperature) on endpoint 1
+  const aps = (packet?.wpan ?? packet)?.zbee_nwk?.zbee_aps, endpoint = write ? aps?.dst : aps?.src;
+  endpoint > 1 && (type = TYPE_FLOOR_HEATING_VALVE); // anything we receive on another endpoint is considered a floor heating valve
+
+  const valve = type === TYPE_FLOOR_HEATING_VALVE, formattedEui = formatEui(eui),
+    deviceKey = formatDeviceKey(formattedEui, valve ? endpoint : undefined);
+  if (!knownDevices.has(deviceKey)) {
+    console.warn(`Received attributes from unknown ${type.replaceAll('_', ' ')} with serial number "${deviceKey}". Consider adding it to the "${ configFile }" file to provide a better device discovery record. Device will ${ (config.publish_unknown_devices ?? true) ? 'be published using generic information' : 'not be published, as "publish_unknown_devices" is set to "false"' }.`);
     if (config.publish_unknown_devices ?? true) {
-      await publishDevice(eui, type);
+      const device = knownDevices.get(formattedEui);
+      if (valve && device?.type !== TYPE_FLOOR_HEATING_CONTROLLER) {
+        // until its first valve reports, a controller shows up as a radiator thermostat: remove it, then add the controller
+        device && await mqttClient.publish(discoveryTopic(formattedEui), '', { retain: true });
+        await publishDevice(eui, TYPE_FLOOR_HEATING_CONTROLLER);
+      }
+
+      await publishDevice(eui, type, valve ? `${endpoint}` : undefined, valve ? { endpoint } : undefined);
     } else {
       // add it to the known-device list anyways / without publishing it to
       // device discovery, in order to not repeat log outputs for this device
-      knownDevices.set(hexEui, { eui, type, unpublished: true });
+      knownDevices.set(deviceKey, { eui, type, unpublished: true });
     }
   }
 });

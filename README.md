@@ -311,6 +311,8 @@ In Home Assistant, each configured valve is linked to its floor heating controll
 
 ViLocal adds the floor heating controller when you configure any of its valves. The controller shows diagnostics and a read-only Supply Temperature sensor for the manifold supply pipe.
 
+With `publish_unknown_devices` (the default), ViLocal also adds valves you did not configure, along with their controller, once a valve reports. Until then, a controller can show up as a radiator thermostat, because it reports its supply temperature like one. ViLocal replaces it with the controller when the first valve reports.
+
 To send requested output levels from Home Assistant, enable command forwarding and use a paired Ember Router. With `pass_through_commands = false`, Home Assistant shows Requested Output Level as a read-only sensor. Vitoconnect can replace the requested level on its next update. ViCare still manages room-temperature targets and schedules. [Enable Thermostat Writes](#5-optional-enable-thermostat-writes)
 
 With a shared adapter, Output Active can lag until the next controller report. For direct MQTT access, see [Floor Heating MQTT Topics](#floor-heating-mqtt-topics).

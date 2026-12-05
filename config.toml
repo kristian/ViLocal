@@ -16,8 +16,8 @@ buffer_format = "hex"
 # the network key of your ZigBee network, see README.md for instructions on how to capture a transport key
 network_key = "1234567890abcedf1234567890abcedf"
 
-# whether to publish unknown thermostats / climate sensors to device discovery, defaults to true
-# if set to true, devices that are not present in the 'thermostat' or 'climate_sensor' sections will be published with generic device names. a warning will be printed to the logs
+# whether to publish unknown thermostats, floor heating devices and climate sensors to device discovery, defaults to true
+# if set to true, devices that are not present in the 'thermostats', 'floor_heating_valves' or 'climate_sensors' sections will be published with generic device names. a warning will be printed to the logs
 publish_unknown_devices = true
 
 # whether to retain the state of all thermostats / climate sensors, defaults to false
