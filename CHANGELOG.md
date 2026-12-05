@@ -2,6 +2,10 @@
 
 This file documents all *major & minor* releases. For revisions, please consult the [commit history](https://github.com/kristian/ViLocal/commits/main).
 
+## [3.10] - 2026-12-05
+
+Rename the floor heating configuration section from `[floor_thermostats]` to `[floor_heating_valves]`. ViLocal no longer reads `[floor_thermostats]`, so rename the section in your configuration when upgrading. The entries stay the same: `endpoint` is the zone number shown in the ViCare app, from 1 to 6.
+
 ## [3.9] - 2026-12-03
 
 Remove the router keepalive: `start.sh` no longer accepts `--router-keepalive`, so drop it from your launch command. Vitoconnect never asked for the reports it sent. It checks its routers with routing table requests instead, which a shared adapter cannot answer while it captures, so the ViCare app may show its router as timed out between writes.

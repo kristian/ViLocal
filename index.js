@@ -38,7 +38,7 @@ const defaultMfgCode = 0x1221; // Viessmann Elektronik GmbH
 // zbtk uses console.log for capture diagnostics. Reserve stdout for pass-through commands.
 console.log = console.info = console.debug = console.error;
 
-const TYPE_THERMOSTAT = 'thermostat', TYPE_FLOOR_CONTROLLER = 'floor_controller', TYPE_FLOOR_THERMOSTAT = 'floor_thermostat', TYPE_CLIMATE_SENSOR = 'climate_sensor';
+const TYPE_THERMOSTAT = 'thermostat', TYPE_FLOOR_HEATING_CONTROLLER = 'floor_heating_controller', TYPE_FLOOR_HEATING_VALVE = 'floor_heating_valve', TYPE_CLIMATE_SENSOR = 'climate_sensor';
 
 const configFile = (await exists('local_config.toml')) ? 'local_config.toml' : 'config.toml';
 const config = parseToml(await fs.readFile(configFile, 'utf8'));
@@ -61,7 +61,7 @@ const routerRequests = (config.mqtt.router_requests ?? true) === true;
 async function iterateDevices(callback) {
   for (const [type, devices] of Object.entries({
     [TYPE_THERMOSTAT]: config.thermostats ?? {},
-    [TYPE_FLOOR_THERMOSTAT]: config.floor_thermostats ?? {},
+    [TYPE_FLOOR_HEATING_VALVE]: config.floor_heating_valves ?? {},
     [TYPE_CLIMATE_SENSOR]: config.climate_sensors ?? {}
   })) {
     for (const [id, options] of Object.entries(devices)) {
@@ -85,24 +85,24 @@ config.mqtt.online ??= true; // if not set, use a online topic
 const configDevices = new Map();
 await iterateDevices((type, id, options) => {
   if (!options?.serial_no) {
-    throw new TypeError(`Missing "serial_no" of ${type.replace('_', ' ')} "${id}" in "${ configFile }"`);
+    throw new TypeError(`Missing "serial_no" of ${type.replaceAll('_', ' ')} "${id}" in "${ configFile }"`);
   }
 
-  const eui = fromHex(options.serial_no), endpoint = type === TYPE_FLOOR_THERMOSTAT ? options.endpoint : undefined;
-  if (type === TYPE_FLOOR_THERMOSTAT && (eui.length !== 8 || !Number.isInteger(endpoint) || endpoint < 1 || endpoint > 240)) {
-    throw new TypeError(`Floor thermostat zone "${id}" requires an eight-byte controller "serial_no" and an integer "endpoint" from 1 to 240`);
+  const eui = fromHex(options.serial_no), endpoint = type === TYPE_FLOOR_HEATING_VALVE ? options.endpoint : undefined;
+  if (type === TYPE_FLOOR_HEATING_VALVE && (eui.length !== 8 || !Number.isInteger(endpoint) || endpoint < 1 || endpoint > 240)) {
+    throw new TypeError(`Floor heating valve "${id}" requires an eight-byte controller "serial_no" and an integer "endpoint" from 1 to 240`);
   }
   const formattedEui = formatEui(eui), deviceKey = formatDeviceKey(formattedEui, endpoint);
   if (configDevices.has(deviceKey)) {
     throw new TypeError(`Duplicate device "${deviceKey}" for "${id}"`);
   }
-  if (type === TYPE_FLOOR_THERMOSTAT) {
+  if (type === TYPE_FLOOR_HEATING_VALVE) {
     const controller = configDevices.get(formattedEui);
     if (!controller) {
-      configDevices.set(formattedEui, { eui, type: TYPE_FLOOR_CONTROLLER });
-    } else if (controller.type !== TYPE_FLOOR_CONTROLLER) {
-      throw new TypeError(`Floor thermostat controller "${formattedEui}" is also configured as another device. ` +
-        'Remove the separate controller entry and configure its zones under [floor_thermostats]. ViLocal adds the controller automatically.');
+      configDevices.set(formattedEui, { eui, type: TYPE_FLOOR_HEATING_CONTROLLER });
+    } else if (controller.type !== TYPE_FLOOR_HEATING_CONTROLLER) {
+      throw new TypeError(`Floor heating controller "${formattedEui}" is also configured as another device. ` +
+        'Remove the separate controller entry and configure its valves under [floor_heating_valves]. ViLocal adds the controller automatically.');
     }
   }
 
@@ -140,7 +140,7 @@ const knownDevices = new Map(); // hex EUI -> { eui, type, unpublished }, unpubl
  * Publish a device to Home Assistant's MQTT discovery service.
  *
  * @param {Buffer} eui the EUI-64 of the device derived from the options.serial_no
- * @param {string} type "thermostat", "floor_thermostat", "floor_controller" or "climate_sensor"
+ * @param {string} type "thermostat", "floor_heating_valve", "floor_heating_controller" or "climate_sensor"
  * @param {string} [id] the ID of the device
  * @param {object} [options] config. options for the device
  * @param {string} [options.name] the name of the device
@@ -168,11 +168,11 @@ async function publishDevice(eui, type, id, options) {
       genericName = 'Thermostat';
       deviceModel = 'ZK03840';
       break;
-    case TYPE_FLOOR_CONTROLLER:
+    case TYPE_FLOOR_HEATING_CONTROLLER:
       genericName = 'Floor Thermostat';
       deviceModel = 'ZK03838';
       break;
-    case TYPE_FLOOR_THERMOSTAT:
+    case TYPE_FLOOR_HEATING_VALVE:
       genericName = 'Floor Thermostat Zone';
       break;
     case TYPE_CLIMATE_SENSOR:
@@ -184,7 +184,7 @@ async function publishDevice(eui, type, id, options) {
   }
 
   genericName = translation?.deviceTypes?.[type] ?? genericName;
-  const name = options?.name ?? (type === TYPE_FLOOR_THERMOSTAT ? `${genericName} ${endpoint}` : genericName);
+  const name = options?.name ?? (type === TYPE_FLOOR_HEATING_VALVE ? `${genericName} ${endpoint}` : genericName);
 
   // add device to the known devices list
   knownDevices.set(hexEui, { eui, type });
@@ -231,7 +231,7 @@ async function publishDevice(eui, type, id, options) {
       manufacturer: 'Viessmann',
       model: `ViCare ${genericName}`,
       ...(deviceModel ? { model_id: deviceModel } : {}),
-      ...(type === TYPE_FLOOR_THERMOSTAT ? { via_device: formattedEui } : {}),
+      ...(type === TYPE_FLOOR_HEATING_VALVE ? { via_device: formattedEui } : {}),
       ...(options?.suggested_area ? { suggested_area: options.suggested_area } : {})
     },
     origin: { // see https://www.home-assistant.io/integrations/mqtt/#adding-information-about-the-origin-of-a-discovery-message
@@ -253,8 +253,8 @@ async function publishDevice(eui, type, id, options) {
 
   // depending of the type of device, different components will be announced:
   // - thermostats expose as a climate component
-  // - floor thermostat zones expose the requested output level and relay state
-  // - floor controllers expose the supply temperature and diagnostics
+  // - floor heating valves expose the requested output level and relay state
+  // - floor heating controllers expose the supply temperature and diagnostics
   // - climate sensors expose as a temperature and humidity sensor
   // physical devices expose the Zigbee link quality. Battery devices also expose the battery level.
   if (type === TYPE_THERMOSTAT) {
@@ -419,7 +419,7 @@ async function publishDevice(eui, type, id, options) {
     });
   }
 
-  if (type === TYPE_FLOOR_CONTROLLER) {
+  if (type === TYPE_FLOOR_HEATING_CONTROLLER) {
     Object.assign(discovery.components, discoveryComponent('supply_temperature', 'sensor', {
       name: 'Supply Temperature',
       device_class: 'temperature',
@@ -429,7 +429,7 @@ async function publishDevice(eui, type, id, options) {
       value_template: '{{ none if (value | int) == -32768 else (value | int) / 100 }}',
       state_class: 'measurement'
     }));
-  } else if (type === TYPE_FLOOR_THERMOSTAT) {
+  } else if (type === TYPE_FLOOR_HEATING_VALVE) {
     Object.assign(discovery.components, {
       ...discoveryComponent('requested_output_level', passThrough ? 'number' : 'sensor', {
         name: 'Requested Output Level',
@@ -451,7 +451,7 @@ async function publishDevice(eui, type, id, options) {
     });
   }
 
-  if (type === TYPE_CLIMATE_SENSOR || (type === TYPE_FLOOR_THERMOSTAT && options.climate_sensor_serial_no)) {
+  if (type === TYPE_CLIMATE_SENSOR || (type === TYPE_FLOOR_HEATING_VALVE && options.climate_sensor_serial_no)) {
     const sensorTopic = type === TYPE_CLIMATE_SENSOR ? deviceTopic : `${mqttTopic}/${formatEui(options.climate_sensor_serial_no)}`;
     Object.assign(discovery.components, {
       ...discoveryComponent('temperature', 'sensor', {
@@ -493,7 +493,7 @@ async function publishDevice(eui, type, id, options) {
     });
   }
 
-  if (type !== TYPE_FLOOR_THERMOSTAT) {
+  if (type !== TYPE_FLOOR_HEATING_VALVE) {
     const diagnosticsTopic = `${mqttTopic}/${formattedEui}`;
     Object.assign(discovery.components, {
       ...discoveryComponent('link_quality', 'sensor', {
@@ -750,7 +750,7 @@ if (passThrough) {
   await mqttClient.subscribeAsync(`${mqttTopic}/+/+/+/set`,
     // in MQTT protocol version 5, we can specify to essentially "ignore" retain for set message
     mqttClient.options?.protocolVersion === 5 ? { rap: true, rh: 2 } : {}
-  ); // device EUI or zone ID / cluster / attribute / set
+  ); // device EUI or device key (e.g. device EUI + endpoint) / cluster / attribute / set
   mqttClient.on('message', async (topic, message, packet) => {
     if (packet?.retain || !topic.startsWith(`${mqttTopic}/`) || !topic.endsWith('/set')) {
       return;
@@ -825,9 +825,9 @@ const capEmitter = await processCap(config.named_pipe ?? stdin, {
           case !eui || endpoint === undefined:
             break;
           case clusterId === 0x0008: // Level Control
-          // keep the floor controller's endpoint 1 temperature reports on its bare EUI.
+          // keep the floor heating controller's endpoint 1 temperature reports on its bare EUI.
           case clusterId === 0x0201 && attrId === 0x0000 && (write || endpoint !== 1) &&
-              configDevices.get(formatEui(eui))?.type === TYPE_FLOOR_CONTROLLER: {
+              configDevices.get(formatEui(eui))?.type === TYPE_FLOOR_HEATING_CONTROLLER: {
             const deviceKey = formatDeviceKey(formatEui(eui), endpoint);
             return `${mqttTopic}/${deviceKey}/${toHex(cluster)}/${toHex(attr.id).toLowerCase()}`;
           }
@@ -867,7 +867,7 @@ capEmitter.on('attribute', async function(attr, context) {
 
   const hexEui = eui.toString('hex');
   if (!knownDevices.has(hexEui)) {
-    console.warn(`Received attributes from unknown ${type.replace('_', ' ')} with serial number "${formatEui(eui)}". Consider adding it to the "${ configFile }" file to provide a better device discovery record. Device will ${ (config.publish_unknown_devices ?? true) ? 'be published using generic information' : 'not be published, as "publish_unknown_devices" is set to "false"' }.`);
+    console.warn(`Received attributes from unknown ${type.replaceAll('_', ' ')} with serial number "${formatEui(eui)}". Consider adding it to the "${ configFile }" file to provide a better device discovery record. Device will ${ (config.publish_unknown_devices ?? true) ? 'be published using generic information' : 'not be published, as "publish_unknown_devices" is set to "false"' }.`);
     if (config.publish_unknown_devices ?? true) {
       await publishDevice(eui, type);
     } else {

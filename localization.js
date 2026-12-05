@@ -2,8 +2,8 @@ export const translations = {
   de: {
     deviceTypes: {
       thermostat: 'Heizkörperthermostat',
-      floor_controller: 'Fußbodenthermostat',
-      floor_thermostat: 'Fußbodenthermostat-Zone',
+      floor_heating_controller: 'Fußbodenthermostat',
+      floor_heating_valve: 'Fußbodenthermostat-Zone',
       climate_sensor: 'Klimasensor'
     },
     components: {

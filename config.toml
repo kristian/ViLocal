@@ -112,11 +112,11 @@ suggested_area = "Bedroom"
 # optional serial number / EUI-64 Id of an associated climate sensor, for better temperature and humidity readings of the climate device
 climate_sensor_serial_no = "01-02-03-04-05-06-07-08"
 
-# a list of floor thermostats, one entry per valve / zone
-[floor_thermostats]
+# a list of floor heating valves, one entry per valve of a ViCare floor heating controller
+[floor_heating_valves]
 
-# repeat the floor thermostats serial number and set the endpoint to the zone number
-[floor_thermostats.bathroom]
+# repeat the controller's serial number for each valve; endpoint is the valve's zone number shown in ViCare (1-6)
+[floor_heating_valves.bathroom]
 serial_no = "AB-CD-EF-12-34-56-78-91"
 endpoint = 5
 name = "Bathroom"
