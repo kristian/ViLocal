@@ -614,7 +614,7 @@ With command forwarding to Ember Router enabled, use the "External Window Open" 
 
 For direct MQTT control, publish `true` or `false` without retain to `<mqttBase>/<EUI>/0x0201/0x4003/set`. The "Window Open" sensor shows the thermostat's reported state.
 
-The thermostats do not report the External Window Open state, and Vitoconnect never reads it. With `--router` or active sniffing, ViLocal therefore reads it from each thermostat about every 3 minutes, one thermostat at a time, so the switch also shows the right state after a restart.
+The thermostats do not report the External Window Open state, and Vitoconnect never reads it. With `--router` or active sniffing, ViLocal therefore reads it once from each thermostat after it starts, again every 3 minutes until the thermostat answers (for at most an hour), so the switch also shows the right state after a restart. Later changes come from the writes ViLocal sends.
 
 Replace the entity IDs in this example with your contact sensor and thermostat switch.
 

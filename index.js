@@ -135,7 +135,7 @@ const mqttConnected = async () => {
 await mqttConnected(); // set ViLocal online
 mqttClient.on('connect', mqttConnected);
 
-const knownDevices = new Map(); // device key -> { eui, type, unpublished }, unpublished: true if not published to discovery
+const knownDevices = new Map(); // device key -> { eui, type, externalWindowOpen, unpublished }, unpublished: true if not published to discovery
 const discoveryTopic = deviceKey => `${config.mqtt?.device_discovery_prefix ?? 'homeassistant'}/device/vilocal_${deviceKey}/config`;
 /**
  * Publish a device to Home Assistant's MQTT discovery service.
@@ -549,7 +549,15 @@ for (const { eui, type, id, options } of configDevices.values()) {
   await publishDevice(eui, type, id, options);
 }
 
-function findDeviceAddr(eui) {
+/**
+ * Find the device address corresponding to the given EUI.
+ *
+ * @param {Buffer|string} eui - The EUI of the device to look up.
+ * @param {boolean} reverse - Whether to reverse the byte order of the EUI.
+ * @returns {Buffer|undefined} the device address as a buffer if found, otherwise undefined
+ */
+function findDeviceAddr(eui, reverse) {
+  eui = fromHex(eui, reverse); // fromHex checks if eui is a buffer already
   const addr = Object.entries(addressTable).find(([, value]) => Buffer.compare(value, eui) === 0)?.[0];
   return addr ? fromHex(addr, /* reverse=*/true) : undefined;
 }
@@ -709,36 +717,40 @@ if (passThrough) {
     });
   };
 
-  // The thermostats never report External Window Open, and Vitoconnect never reads it, so poll it for the
-  // Home Assistant switch, e.g. after a restart: each thermostat with a known NWK address about every
-  // 3 minutes, one at a time, as Vitoconnect polls its devices' diagnostics. Only where ViLocal can send a
-  // read: with --router (the reply is published) or active sniffing (the capture publishes the response).
+  // the thermostats never report External Window Open, and Vitoconnect never reads it, so read it once for the
+  // Home Assistant switch, e.g. after a restart: each thermostat with a known NWK address, one at a time, in
+  // rounds of 3 minutes until it answered. later changes come from ViLocal's own writes. only where ViLocal
+  // can send a read: with --router (the reply is published) or active sniffing (the capture publishes it)
   if (router || activeSniffer) {
-    const pollSeconds = 180;
-    const pollExternalWindowOpen = async eui => {
-      const formattedEui = formatEui(eui);
+    const pollSeconds = 180, pollExternalWindowOpen = async device => {
+      const formattedEui = formatEui(device.eui);
       try {
         const { payload, confirm } = attributeCommand('read', 0x0201, 0x4003, await nextZclSeqNo(), undefined,
           { mfgCode: defaultMfgCode });
         await sendZcl({
-          addr: findDeviceAddr(eui),
+          addr: findDeviceAddr(device.eui, /* reverse=*/true),
           clusterId: 0x0201,
           payload,
           label: `poll of 0x0201/0x4003 for ${formattedEui}`,
-          confirmed: reply => pubAttr(formattedEui, '0x0201', '0x4003', confirm(reply))
+          confirmed: reply => {
+            device.externalWindowOpen = confirm(reply);
+            return pubAttr(formattedEui, '0x0201', '0x4003', device.externalWindowOpen);
+          }
         });
       } catch (error) {
         logger.warn(`Could not poll External Window Open of ${formattedEui}: ${error.message}`);
       }
     };
-    const startPolling = () => startAttributePolling({
-      intervalSeconds: pollSeconds,
-      devices: () => [...knownDevices.values()]
-        .filter(({ eui, type, unpublished }) => type === TYPE_THERMOSTAT && !unpublished && findDeviceAddr(eui))
-        .map(({ eui }) => eui),
-      read: pollExternalWindowOpen,
-      log: logger.warn
-    });
+    const startPolling = () => {
+      const stopPolling = startAttributePolling({
+        intervalSeconds: pollSeconds,
+        devices: () => [...knownDevices.values()].filter(({ eui, type, unpublished, externalWindowOpen }) =>
+          type === TYPE_THERMOSTAT && !unpublished && externalWindowOpen === undefined && findDeviceAddr(eui, /* reverse=*/true)),
+        read: pollExternalWindowOpen,
+        log: logger.warn
+      });
+      setTimeout(stopPolling, 60 * 60 * 1000).unref(); // as a safety net, stop after an hour, even if a thermostat never answered
+    };
     activeSniffer ? activeSniffer.capturing.then(startPolling) : startPolling();
   }
 
@@ -765,7 +777,6 @@ if (passThrough) {
 
     const { formattedEui, endpoint } = device;
     const eui = fromHex(formattedEui, /* reverse=*/true), addr = findDeviceAddr(eui);
-
     (resendMessage = async () => {
       try {
         await passThroughWrite({
@@ -790,7 +801,7 @@ async function pubAttr(eui, cluster, attr, value, endpoint) {
 if (routerRequests && router) {
   await subscribeAttributeCommands({
     mqttClient, mqttTopic, router,
-    resolveDest: eui => findDeviceAddr(fromHex(eui, /* reverse=*/true))?.readUInt16BE(0),
+    resolveDest: eui => findDeviceAddr(eui, /* reverse=*/true)?.readUInt16BE(0),
     nextSeqNo: nextZclSeqNo,
     pubAttr
   });
@@ -891,5 +902,9 @@ capEmitter.on('attribute', async function(attr, context) {
       // device discovery, in order to not repeat log outputs for this device
       knownDevices.set(deviceKey, { eui, type, unpublished: true });
     }
+  }
+
+  if (type === TYPE_THERMOSTAT && attr.id.readUInt16BE(0) === 0x4003) { // External Window Open
+    knownDevices.get(deviceKey).externalWindowOpen = attr.value; // known now, no need to poll it
   }
 });
