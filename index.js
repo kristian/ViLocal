@@ -292,6 +292,9 @@ async function publishDevice(eui, type, id, options) {
         max_temp: 30.0, // taken from ViCare app
         temperature_unit: 'C', // ZigBee works in Celsius, XXX: support for Fahrenheit needs a conversion / feature
         optimistic: !!config.optimistic_climate_control,
+        // in optimistic mode HA starts with a setpoint of 21 °C until the first one is received, with NaN it shows none instead.
+        // NaN needs to be a string, as JSON has none, and the precision must stay 0.1, as HA fails to round NaN to halves or whole degrees
+        initial: config.optimistic_climate_control ? 'nan' : undefined,
         precision: 0.1,
 
         // use an existing retained topic to publish the fixed climate control mode
