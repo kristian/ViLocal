@@ -20,7 +20,7 @@ export const translations = {
       child_lock: { name: 'Kindersicherung' },
       supply_temperature: { name: 'Vorlauftemperatur' },
       requested_output_level: { name: 'Ausgangslevel-Sollwert' },
-      output_active: { name: 'Ausgangslevel' },
+      output_active: { name: 'Stellantrieb aktiv' },
       humidity: { name: 'Luftfeuchtigkeit' },
       battery_level: { name: 'Batteriestand' },
       link_quality: { name: 'Verbindungsqualität' },

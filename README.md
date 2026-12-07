@@ -39,7 +39,7 @@ This guide describes how to set-up ViLocal using a Raspberry Pi and a Home Assis
 
 The first step is to set-up your ZigBee sniffing hardware. This set-up is done on a clean Raspberry Pi with Raspberry Pi OS Lite (aka Raspbian w/o a desktop environment), however as mentioned beforehand, it should work on similar hardware / VMs as well.
 
-Depending on which [capture hardware](https://github.com/kristian/zbtk/blob/main/docs/tested-capture-devices.md) you plan on using, follow the set-up instructions provided. ViLocal was first developed with a Ubisys Wireshark stick and later with an SMLIGHT SLZB-06M ethernet dongle. Both are quite straightforward to set up. A major advantage of the SMLIGHT dongle, compared to the Ubisys stick is, that it can be freely placed anywhere in your house using ethernet / PoE and also the set-up does not require any drivers or manual patching of the Linux kernel. The SMLIGHT dongle is a true "out-of-the-box" solution, just make sure the device & radio firmware are up-to-date, by using the OTA update in its web UI and you are ready to go! 
+Choose a capture device from the [Tested Devices](#tested-devices) and follow its set-up instructions in the ZigBee Toolkit's [list of tested capture devices](https://github.com/kristian/zbtk/blob/main/docs/tested-capture-devices.md). Every capture device can read your ViCare devices. An EmberZNet adapter, marked ✅ in a "Writing" column, also gives you the easiest way to find your network key in step 2 and lets you change thermostat settings in step 5. Adapters connected via Ethernet / PoE can be placed anywhere in your house and need no drivers. Keep the adapter's firmware up to date, for example with the OTA update in its web interface.
 
 Install [Node.js](https://nodejs.org/en/download) 22.12.0 or later, preferably an LTS version. Check the current engine requirement in [`package.json`](package.json). Any installation method from the Node.js website works. To [run ViLocal as a service](#4-run-vilocal-as-a-service), a system-wide installation is easiest, because the service runs as `root` and then finds `node` and the globally installed tools. Version managers such as nvm install Node.js for your user only.
 
@@ -68,38 +68,39 @@ The `npm install -g` commands in this guide use `sudo`, because a system-wide No
 > [!TIP]
 > To open a USB adapter's serial port (e.g. `/dev/ttyUSB0`) without `sudo`, your user needs to be in the `dialout` group. Add it with `sudo usermod -aG dialout "$USER"`, then log out and back in. Raspberry Pi OS already adds its default user to this group.
 
-While you are at it, also install the ZigBee Toolkit (`zbtk`), it will come in handy later:
+Then install the command line tools used in this guide:
 
 ```bash
-sudo npm install -g zbtk
+sudo npm install -g zbtk ember-sniff ember-router
 ```
 
-Follow any other steps required in the [capture device list of the ZigBee Toolkit](https://github.com/kristian/zbtk/blob/main/docs/tested-capture-devices.md), for example, when using the SMLIGHT stick, we will use a CLI tool called `ember-sniff` to pipe in the required (P)CAP data into ViLocal, so install it as well:
+- [`zbtk`](https://github.com/kristian/zbtk), the ZigBee Toolkit, decodes captured traffic and creates install codes.
+- [`ember-sniff`](https://github.com/kristian/ember-sniff) captures with an EmberZNet adapter.
+- [`ember-router`](https://github.com/kristian/ember-router) pairs an EmberZNet adapter with your ViCare network as a router and sends thermostat commands.
 
-```bash
-sudo npm install -g ember-sniff
-```
-
-Nice, first steps complete and you are now ready to capture first packets in your ViCare ZigBee network.
+With another capture device, you don't need `ember-sniff`. Instead, follow the remaining set-up steps for your device in the [list of tested capture devices](https://github.com/kristian/zbtk/blob/main/docs/tested-capture-devices.md).
 
 ### 2. Find the Channel and Network Key of your ViCare Network
 
 To read your ViCare network, ViLocal needs two things: the channel the network uses, and the so called "Network Key", which encrypts the traffic in the network. There are two ways to find them:
 
-- **Recommended: pair your adapter as a router.** If your capture device is an EmberZNet adapter, such as the SMLIGHT SLZB-06M, add it to your ViCare network as a repeater. The network then hands it the key, and Ember Router shows you the channel and the key. You need this pairing anyway if you later want to change thermostat settings ([step 5](#5-optional-enable-thermostat-writes)).
+- **Recommended: pair your adapter as a router.** If your capture device is an EmberZNet adapter (see [Tested Devices](#tested-devices)), add it to your ViCare network as a repeater. The network then hands it the key, and Ember Router shows you the channel and the key. You need this pairing anyway if you later want to change thermostat settings ([step 5](#5-optional-enable-thermostat-writes)).
 - **Fallback: sniff the key while a device joins.** This works with every capture device and adds nothing to your network. However, it needs a spare ViCare device, or you re-pair one of your thermostats. Use it if your capture device can't act as a router (such as the Ubisys stick), if you want to keep your set-up purely passive, or if pairing the adapter fails.
 
 > [!NOTE]
 > The paired adapter shows up as a repeater in the ViCare app. If you only read your devices and don't enable writes in step 5, the app shows this repeater as offline, because an adapter that only captures can't answer the network. If that bothers you, use the fallback.
 
-#### Recommended: Pair your Adapter as a Router
+#### Pair your Adapter as a Router
 
-The adapter needs EmberZNet coordinator (NCP) firmware, so Ember Router can operate it as a Zigbee router. See the "Writing via Ember Router" column in [Tested Devices](#tested-devices) for the adapters tested as a router. With a single adapter, pair the one you capture with. With two adapters, pair the one that will send the commands. Stop any process using that adapter, such as `ember-sniff` or ViLocal, before pairing.
+Ember Router makes an EmberZNet adapter a router of your ViCare network. One adapter is enough: with a single adapter, pair the one you capture with. With two adapters, pair the one that will send the commands. See the "Writing via Ember Router" column in [Tested Devices](#tested-devices) for the adapters tested as a router.
 
-Install Ember Router 2.8.0 or later:
+> [!IMPORTANT]
+> **Keep your adapter on its coordinator firmware.** EmberZNet adapters ship with Zigbee coordinator firmware (also called NCP firmware), and Ember Router needs exactly this firmware to run the adapter as a router. Do **not** flash a router firmware. If your adapter or its web interface lets you choose between a coordinator and a router mode, **leave it in coordinator mode**. With router firmware or in router mode, pairing and writing do not work.
+
+Stop any process using the adapter, such as `ember-sniff` or ViLocal, before pairing. Pairing needs Ember Router 2.8.1 or later, which you installed in [step 1](#1-set-up-your-hardware-for-zigbee-sniffing). Check its version, then set the adapter's address:
 
 ```bash
-sudo npm install -g ember-router
+ember-router --version
 ADAPTER=tcp://192.168.1.42:6638
 ```
 
@@ -151,6 +152,9 @@ Replace `ADAPTER` with your adapter's TCP address or serial port. Run the follow
 
    Note the channel, `19` in this example, and the network key. Keep the key private: anyone who has it can read your ViCare network.
 
+> [!TIP]
+> If you came here from [step 5](#5-optional-enable-thermostat-writes) to enable thermostat writes, your adapter is now paired. Continue with the [minimal set-up](#minimal-set-up).
+
 To check that capturing works, capture with the key. With two adapters, use your capture adapter's address instead of `$ADAPTER`:
 
 ```bash
@@ -165,7 +169,7 @@ After a while (depending on how busy your ZigBee network is), you should see att
 
 Find the channel of your network first, then capture the network key while a ViCare device joins.
 
-Follow the [installation instructions of the ZigBee Toolkit](https://github.com/kristian/zbtk?tab=readme-ov-file#installation). Then start executing the steps as described in the [application example of the ZigBee Toolkit](https://github.com/kristian/zbtk?tab=readme-ov-file#application-examples), to check for which ZigBee channel is used by your ViCare network.
+Follow the [application example of the ZigBee Toolkit](https://github.com/kristian/zbtk?tab=readme-ov-file#application-examples) to find the ZigBee channel your ViCare network uses.
 
 Depending on the [capture device](https://github.com/kristian/zbtk/blob/main/docs/tested-capture-devices.md) you use, switching channels might be slightly different. However essentially it always comes down to changing a parameter to switch the channel and trial and error iterating through all possible channels 11-26, until you find the channel ZigBee data is transmitted on:
 
@@ -216,7 +220,7 @@ Key was automatically added to pre-configured key list
 ------------------------------------------------------------
 ```
 
-Cool! You successfully sniffed `52f0fe8052ebb35907daa243c95a2ff4`, which is the Network Key of your ViCare network.
+The captured transport key, `52f0fe8052ebb35907daa243c95a2ff4`, is the network key of your ViCare network.
 
 </details>
 
@@ -329,7 +333,7 @@ serial_no = "FF-EE-DD-CC-BB-AA-00-00"
 name = "Bathroom"
 ```
 
-That should be it! Start up ViLocal and use the same piped input stream of your device, that you had been using before to start the ZigBee Toolkit:
+Start ViLocal with the same capture command you used before to run the ZigBee Toolkit:
 
 ```bash
 ember-sniff -p tcp://192.168.1.42:6638 -c 19 | yarn run start
@@ -401,19 +405,70 @@ If you see ViLocal running, enable the service, to run it automatically after st
 sudo systemctl enable vilocal.service
 ```
 
-Congratulations! You just set-up a fully local integration of your ViCare thermostats and climate sensors into Home Assistant!
+ViLocal now runs as a service and brings your ViCare thermostats and climate sensors into Home Assistant, fully locally.
 
 ### 5. Optional: Enable Thermostat Writes
 
-Use [Ember Router](https://github.com/kristian/ember-router) to send thermostat commands from MQTT to the ViCare network. ViLocal still reads attributes from sniffed traffic. You can use two adapters, alternate one Ember adapter between capture and writes, or — with a single adapter — send commands directly while sniffing continues (active sniffing). See [Tested Devices](#tested-devices) for the adapters tested with each write mode.
+So far, ViLocal only listens to your ViCare network. To change a thermostat's setpoint or pass on a window sensor's state from Home Assistant, ViLocal has to send commands into the network, and only a member of the network can do that. For this, you add an adapter to your ViCare network as a router, which the ViCare app calls a repeater. ViLocal still reads everything from the captured traffic. The router only sends the commands.
 
-#### Choosing a write mode
+Any capture device can read your network, but only EmberZNet adapters can join it as a router: see the "Writing" columns in [Tested Devices](#tested-devices). If you capture with another device, add an EmberZNet adapter for writing and keep capturing as before.
+
+#### Minimal Set-Up
+
+1. **Pair the adapter as a router.** If you paired your adapter in step 2, it already is one, so skip this. Otherwise follow [Pair your Adapter as a Router](#pair-your-adapter-as-a-router), and keep the adapter on its coordinator firmware. With one adapter, pair the one you capture with. If you have a second EmberZNet adapter, pair that one instead, see [One or Two Adapters](#one-or-two-adapters).
+
+2. **Add the router to the service.** In `vilocal.service` from [step 4](#4-run-vilocal-as-a-service), put the router in front of the capture command. With one adapter for capturing and writing, use its address twice:
+
+   ```ini
+   ExecStart=/home/kristian/ViLocal-main/start.sh --shared-adapter \
+     --router /usr/bin/ember-router -p tcp://192.168.1.42:6638 \
+       -m UBISYS_TECHNOLOGIES_GMBH --answer-coordinator-requests -- \
+     /usr/bin/ember-sniff -p tcp://192.168.1.42:6638 -c 19
+   ```
+
+   With a second adapter for writing, use its address for the router, leave out `--shared-adapter`, and add `-gg`, so the router reconnects if it loses the adapter:
+
+   ```ini
+   ExecStart=/home/kristian/ViLocal-main/start.sh \
+     --router /usr/bin/ember-router -p tcp://192.168.1.43:6638 -gg \
+       -m UBISYS_TECHNOLOGIES_GMBH --answer-coordinator-requests -- \
+     /usr/bin/ember-sniff -p tcp://192.168.1.42:6638 -c 19
+   ```
+
+   `-m UBISYS_TECHNOLOGIES_GMBH` is the manufacturer code you paired the adapter with. `--answer-coordinator-requests` lets the router answer Vitoconnect's checks.
+
+3. **With one adapter, turn on optimistic mode.** Capture pauses for about a second while the adapter sends a command, so ViLocal can miss the thermostat's answer. Set the following in `local_config.toml`, if present, or `config.toml`, so Home Assistant shows a new setpoint right away:
+
+   ```toml
+   optimistic_climate_control = true
+   ```
+
+4. **Restart the service:**
+
+   ```bash
+   sudo systemctl daemon-reload
+   sudo systemctl restart vilocal.service
+   ```
+
+Once ViLocal has run for a few minutes, change a thermostat's setpoint in Home Assistant. The thermostat's display shows the new setpoint shortly after. All other write options keep their defaults. You only need them for the [Advanced Write Options](#advanced-write-options).
+
+#### One or Two Adapters
+
+With one adapter, capture pauses whenever it sends a command. In between, the ViCare app can show the router as offline, because an adapter that captures can't answer the network. If you have a second EmberZNet adapter, use it for writing: capture never pauses, and the router stays online.
+
+With only one adapter, you can switch to [active sniffing](#single-adapter-via-active-sniffing) later. The adapter then sends commands while it keeps capturing, and the router stays online in the ViCare app. Active sniffing needs some experience with Zigbee, so start with the minimal set-up and switch once writing works.
+
+### Advanced Write Options
+
+The [minimal set-up](#minimal-set-up) is all most users need. This section describes every way ViLocal can send commands, and all of their options.
+
+#### Write Modes
 
 ViLocal supports three ways to get a command onto the ViCare network. All of them keep passive capture as the source of truth for state; they differ in how the command is transmitted.
 
 - **Two adapters (Ember Router).** One adapter sniffs, a second runs `ember-router` as a joined router. Both run continuously.
   - *Pros:* the most robust and lowest-latency option; capture is never interrupted, so write responses are observed immediately; Ember Router handles routing, retries and delivery confirmation, and reports whether a write succeeded. Not experimental.
-  - *Cons:* needs a second EmberZNet adapter. The adapter must use coordinator firmware and not router firmware, which might [cause issues](https://github.com/Nerivec/ember-zli/wiki/Router) in long-term operation.
+  - *Cons:* needs a second EmberZNet adapter. Ember Router runs the adapter's coordinator firmware as a router, which might [cause issues](https://github.com/Nerivec/ember-zli/wiki/Router) in long-term operation.
   - See [Separate Capture and Write Adapters](#separate-capture-and-write-adapters).
 - **One adapter, Ember Router shared mode.** A single adapter alternates: `start.sh` stops the sniffer, runs a short `ember-router write`, then resumes the sniffer.
   - *Pros:* needs only one adapter; still benefits from Ember Router's routing, retries and delivery confirmation during the write.
@@ -426,21 +481,13 @@ ViLocal supports three ways to get a command onto the ViCare network. All of the
 
 If you have a spare adapter, prefer two adapters. With a single adapter, choose active sniffing when uninterrupted capture matters and your devices are within direct range, or Ember Router shared mode when you need its routing and delivery confirmation.
 
-Active sniffing starts from the same set-up: the adapter you paired as a router in [step 2](#2-find-the-channel-and-network-key-of-your-vicare-network). Then back up its tokens and switch it over, see [Single Adapter via Active Sniffing](#single-adapter-via-active-sniffing).
+Every write mode needs an adapter paired as a router, see [Pair your Adapter as a Router](#pair-your-adapter-as-a-router). Pass the manufacturer code used during pairing, `-m UBISYS_TECHNOLOGIES_GMBH`, when resuming the router. `--answer-coordinator-requests` answers Basic attribute reads, Basic Power Source Configure Reporting, and Identify requests while the router session is open.
 
-#### Set Up Ember Router
+To check that Ember Router resumes the saved network, run `ember-router -p "$ADAPTER" -m UBISYS_TECHNOLOGIES_GMBH --answer-coordinator-requests --log-level info`. Stop it with Ctrl+C after it reports the resumed network, so the launcher can open its own session.
 
-Every write mode needs an adapter paired as a router on your ViCare network. If you followed the recommended way in [step 2](#2-find-the-channel-and-network-key-of-your-vicare-network), your adapter already is. If you used the fallback there, or want to write with a second adapter, pair that adapter now, as described in [Recommended: Pair your Adapter as a Router](#recommended-pair-your-adapter-as-a-router) (steps 1 to 5), then come back here. With a single adapter for capture and writes, pair the adapter you capture with.
+#### Write Options
 
-The examples use Ember Router 2.7.2 or later. Pass the manufacturer code used during pairing, `-m UBISYS_TECHNOLOGIES_GMBH`, when resuming the router. `--answer-coordinator-requests` answers Basic attribute reads, Basic Power Source Configure Reporting, and Identify requests while the router session is open.
-
-**Optional check:** Run `ember-router -p "$ADAPTER" -m UBISYS_TECHNOLOGIES_GMBH --answer-coordinator-requests --log-level info` to confirm it resumes the saved network. Stop it with Ctrl+C after it reports the resumed network so the launcher can open its own `ember-router write` session.
-
-#### Configure ViLocal
-
-ViLocal learns each thermostat's current Zigbee short address from captured traffic before it can forward a write to that device.
-
-Set the following top-level options in `local_config.toml`, if present, or `config.toml`:
+With `--router`, ViLocal sends commands to Ember Router over a local socket, as in the [minimal set-up](#minimal-set-up). Without it, ViLocal writes commands to a pipe. For those variants, set the following top-level options in `local_config.toml`, if present, or `config.toml`:
 
 ```toml
 named_pipe = "/run/vicare_sniff.fifo"
@@ -518,11 +565,14 @@ Restart ViLocal to republish the Home Assistant discovery configuration. Capture
 
 #### Single Adapter via Active Sniffing
 
+> [!NOTE]
+> Active sniffing needs some experience with Zigbee. ViLocal takes over the adapter's router identity from a token backup, and you have to hand it back correctly before you use Ember Router on the adapter again. Start with the [minimal set-up](#minimal-set-up) and switch once writing works.
+
 Active sniffing lets **one** adapter capture and send at the same time, without switching modes or re-joining the network. ViLocal passes each command to `ember-sniff`, which sends it while it keeps capturing, so capture and state updates continue throughout.
 
 ViLocal sends as the adapter itself, using the router identity stored in the adapter's **token backup**; it never poses as Vitoconnect or any other device. This needs Ember Router 2.7.2 or later (for the `tokens` command) and `ember-sniff` 1.6 or later.
 
-The adapter must already be a joined router on the ViCare network — pair it exactly as in [step 2](#recommended-pair-your-adapter-as-a-router) above, including `-m UBISYS_TECHNOLOGIES_GMBH`: ViLocal answers Vitoconnect's requests as that adapter. Then, with the adapter idle (not being sniffed or driven), back up its tokens:
+The adapter must already be a joined router on the ViCare network — pair it exactly as in [Pair your Adapter as a Router](#pair-your-adapter-as-a-router), including `-m UBISYS_TECHNOLOGIES_GMBH`: ViLocal answers Vitoconnect's requests as that adapter. Then, with the adapter idle (not being sniffed or driven), back up its tokens:
 
 ```bash
 ember-router tokens -p "$ADAPTER" -o router_tokens_backup.nvm3
