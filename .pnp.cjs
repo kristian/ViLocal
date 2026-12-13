@@ -33,7 +33,7 @@ const RAW_RUNTIME_STATE =
           ["mqtt", "npm:5.16.1"],\
           ["smol-toml", "npm:1.9.1"],\
           ["vilocal", "workspace:."],\
-          ["zbtk", "npm:3.2.1"]\
+          ["zbtk", "npm:3.2.3"]\
         ],\
         "linkType": "SOFT"\
       }]\
@@ -3649,7 +3649,7 @@ const RAW_RUNTIME_STATE =
           ["mqtt", "npm:5.16.1"],\
           ["smol-toml", "npm:1.9.1"],\
           ["vilocal", "workspace:."],\
-          ["zbtk", "npm:3.2.1"]\
+          ["zbtk", "npm:3.2.3"]\
         ],\
         "linkType": "SOFT"\
       }]\
@@ -3984,8 +3984,8 @@ const RAW_RUNTIME_STATE =
       }]\
     ]],\
     ["zbtk", [\
-      ["npm:3.2.1", {\
-        "packageLocation": "./.yarn/cache/zbtk-npm-3.2.1-9786961360-5d9cd715bc.zip/node_modules/zbtk/",\
+      ["npm:3.2.3", {\
+        "packageLocation": "./.yarn/cache/zbtk-npm-3.2.3-371cd4b96c-01475d28dc.zip/node_modules/zbtk/",\
         "packageDependencies": [\
           ["binary-parser-codec", "npm:1.0.1"],\
           ["cap-decoders", "npm:0.2.0"],\
@@ -3995,7 +3995,7 @@ const RAW_RUNTIME_STATE =
           ["traverse", "npm:0.6.14"],\
           ["whence", "npm:2.1.0"],\
           ["yargs", "npm:18.2.0"],\
-          ["zbtk", "npm:3.2.1"]\
+          ["zbtk", "npm:3.2.3"]\
         ],\
         "linkType": "HARD"\
       }]\

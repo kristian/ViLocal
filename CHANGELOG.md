@@ -2,6 +2,10 @@
 
 This file documents all *major & minor* releases. For revisions, please consult the [commit history](https://github.com/kristian/ViLocal/commits/main).
 
+## [3.11] - 2026-12-13
+
+ViLocal now retains its own state of each device as one JSON object in `<mqttBase>/<EUI>/vilocal_state`. It holds the device's Zigbee network address, so after a restart ViLocal can send commands and publish attributes right away, instead of waiting for each device to show up in the capture first. It also holds a thermostat's learned valve range: on the first start, ViLocal moves the range from `<mqttBase>/<EUI>/valve_position/attributes` there and removes the old topic.
+
 ## [3.10] - 2026-12-05
 
 Rename the floor heating configuration section from `[floor_thermostats]` to `[floor_heating_valves]`. ViLocal no longer reads `[floor_thermostats]`, so rename the section in your configuration when upgrading. The entries stay the same: `endpoint` is the zone number shown in the ViCare app, from 1 to 6.

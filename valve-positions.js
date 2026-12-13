@@ -35,17 +35,18 @@ const CALIBRATION_STEP_TOLERANCE = 1; // extra sweep steps allowed beyond the ti
 
 export const valvePositionTopics = {
   actual: '0x0201/0x4008',
-  target: '0x0201/0x4009',
-  attributes: 'valve_position/attributes'
+  target: '0x0201/0x4009'
 };
 
 const usableRangeTemplate = `low is integer and high is integer and ${MIN_ESTIMATED_TRAVEL} < high - low <= ${VALVE_TRAVEL}`;
 
+// the range is retained as "valve_position" in the device's state object, see device-state.js
 export const valvePositionTemplates = {
-  attributes: '{{ value or "{}" }}',
+  attributes: '{{ (value_json.valve_position if value_json is mapping and value_json.valve_position is mapping else {}) | tojson }}',
   availability: `
-    {%- set low = value_json.low if value_json is mapping else none -%}
-    {%- set high = value_json.high if value_json is mapping else none -%}
+    {%- set range = value_json.valve_position if value_json is mapping else none -%}
+    {%- set low = range.low if range is mapping else none -%}
+    {%- set high = range.high if range is mapping else none -%}
     {{- 'true' if ${usableRangeTemplate} else 'false' -}}
   `,
   value: `
@@ -78,9 +79,6 @@ function extendRange(range, value) {
   }
 }
 
-const attrsSuffix = `/${valvePositionTopics.attributes}`;
-const retained = { retain: true, qos: 1 };
-
 const isSweepTarget = value => (value - CALIBRATION_TARGET) % CALIBRATION_STEP === 0;
 
 function followsSweep(reading, value, observedAt) {
@@ -112,10 +110,8 @@ function advanceCalibration(calibration, target, observedAt) {
   return null;
 }
 
-export async function monitorValvePositions(mqttClient, mqttTopic, retainState = false) {
+export function monitorValvePositions(deviceStates) {
   const positions = new Map();
-  const retainedRanges = new Map();
-  const latestReadings = new Map();
   let pending = Promise.resolve();
 
   function enqueue(task) {
@@ -124,59 +120,37 @@ export async function monitorValvePositions(mqttClient, mqttTopic, retainState =
     return result;
   }
 
-  function startCalibration(deviceTopic, observedAt, previousRange) {
-    positions.set(deviceTopic, {
+  function startCalibration(deviceKey, observedAt, previousRange) {
+    positions.set(deviceKey, {
       calibration: { target: CALIBRATION_TARGET, observedAt, previousRange },
       restored: true
     });
   }
 
-  function replay(topic) {
-    return topic && mqttClient.publishAsync(topic, String(latestReadings.get(topic)), { retain: retainState });
-  }
-
-  async function replayPositions(state) {
-    await Promise.all([replay(state.actual), replay(state.target)]);
-  }
-
-  async function persistRange(deviceTopic, { previous, force = false } = {}) {
-    const state = positions.get(deviceTopic);
-    const saved = retainedRanges.get(deviceTopic);
-    const { low, high } = state;
-    const changed = !saved || low !== saved.low || high !== saved.high;
-    if (!changed && !force) {
-      return;
-    }
-
-    const payload = low === undefined ? '' : JSON.stringify({ low, high });
-    await mqttClient.publishAsync(`${deviceTopic}${attrsSuffix}`, payload, retained);
-    retainedRanges.set(deviceTopic, state);
-
-    // refresh both percentages after Home Assistant receives the new bounds.
-    if (hasUsableRange(state) && (changed || retainState)) {
-      await replayPositions(state);
-    } else if (changed && hasUsableRange(saved)) {
-      const lastUsable = state.calibration?.previousRange ?? (hasUsableRange(previous) ? previous : saved);
-      await replayPositions(lastUsable);
+  // Home Assistant recalculates the percentages with the new bounds on the thermostat's next valve report.
+  async function persistRange(deviceKey, { force = false } = {}) {
+    const { low, high } = positions.get(deviceKey);
+    const saved = deviceStates.get(deviceKey, 'valve_position');
+    if (force || low !== saved?.low || high !== saved?.high) {
+      await deviceStates.set(deviceKey, 'valve_position', low === undefined ? undefined : { low, high });
     }
   }
 
-  async function restoreRange(deviceTopic, payload) {
-    const current = positions.get(deviceTopic);
+  async function restoreRange(deviceKey, { low, high, calibrating } = {}) {
+    const current = positions.get(deviceKey);
     if (current?.restored) {
       return;
     }
-    const { low, high, calibrating } = JSON.parse(payload.toString());
     if (calibrating === true) {
       // remove a retained calibration record from an earlier version.
-      startCalibration(deviceTopic, Date.now());
-      await persistRange(deviceTopic, { previous: current, force: true });
+      startCalibration(deviceKey, Date.now());
+      await persistRange(deviceKey, { force: true });
       return;
     }
     if (!isMotorPosition(low) || !isMotorPosition(high) || low > high) {
       return;
     }
-    // a retained replay may arrive after SUBACK and an early live reading.
+    // the retained range may arrive after SUBACK and an early live reading.
     const saved = { low, high };
     let bounds = {
       low: Math.min(current?.low ?? low, low),
@@ -188,41 +162,21 @@ export async function monitorValvePositions(mqttClient, mqttTopic, retainState =
         ? extendRange(saved, current.low < low ? current.low : current.high)
         : current;
     }
-    const state = { ...current, ...bounds, restored: true };
-    retainedRanges.set(deviceTopic, saved);
-    positions.set(deviceTopic, state);
-    if (state.low !== low || state.high !== high) {
-      await persistRange(deviceTopic, { previous: current });
-    } else if (hasUsableRange(state)) {
-      await replayPositions(state);
-    }
+    positions.set(deviceKey, { ...current, ...bounds, restored: true });
+    await persistRange(deviceKey);
   }
 
-  mqttClient.on('message', (topic, payload, packet) => {
-    if (packet.retain && topic.startsWith(`${mqttTopic}/`) && topic.endsWith(attrsSuffix)) {
-      const deviceTopic = topic.slice(0, -attrsSuffix.length);
-      enqueue(() => restoreRange(deviceTopic, payload))
-        .catch(error => console.warn(`Could not restore valve range on ${topic}: ${error.message}`));
-    }
-  });
-  await mqttClient.subscribeAsync(`${mqttTopic}/+${attrsSuffix}`, { qos: 1 })
-    .catch(error => console.warn(`Could not subscribe to retained valve ranges: ${error.message}`));
-  mqttClient.on('connect', () => {
-    enqueue(async () => {
-      for (const deviceTopic of positions.keys()) {
-        // a restarted broker may have lost its retained messages.
-        await persistRange(deviceTopic, { force: true })
-          .catch(error => console.warn(`Could not republish valve range for ${deviceTopic}: ${error.message}`));
-      }
-    });
+  deviceStates.onRestore('valve_position', (deviceKey, range) => {
+    enqueue(() => restoreRange(deviceKey, range))
+      .catch(error => console.warn(`Could not restore valve range of ${deviceKey}: ${error.message}`));
   });
 
-  function observe(deviceTopic, position, value, topic, observedAt) {
-    const previous = positions.get(deviceTopic);
+  function observe(deviceKey, position, value, observedAt) {
+    const previous = positions.get(deviceKey);
     const calibration = previous?.calibration;
     if (position === 'target' && value === CALIBRATION_TARGET) {
       if (!calibration || calibration.target !== CALIBRATION_TARGET) {
-        startCalibration(deviceTopic, observedAt, calibration ? calibration.previousRange : previous);
+        startCalibration(deviceKey, observedAt, calibration ? calibration.previousRange : previous);
       }
       return;
     }
@@ -233,7 +187,7 @@ export async function monitorValvePositions(mqttClient, mqttTopic, retainState =
       const nextCalibration = advanceCalibration(calibration, value, observedAt);
       if (nextCalibration) {
         if (nextCalibration !== calibration) {
-          positions.set(deviceTopic, { ...previous, calibration: nextCalibration });
+          positions.set(deviceKey, { ...previous, calibration: nextCalibration });
         }
         return;
       }
@@ -250,11 +204,10 @@ export async function monitorValvePositions(mqttClient, mqttTopic, retainState =
     const bounds = extendRange(calibratedRange ?? previousRange, value);
     const state = {
       ...(bounds ? previousRange : undefined),
-      [position]: topic,
       ...(bounds ?? { low: value, high: value }),
       restored: !bounds || previous?.restored
     };
-    positions.set(deviceTopic, state);
+    positions.set(deviceKey, state);
   }
 
   return {
@@ -264,13 +217,10 @@ export async function monitorValvePositions(mqttClient, mqttTopic, retainState =
         return;
       }
 
-      const deviceTopic = `${mqttTopic}/${deviceKey}`, topic = `${deviceTopic}/${valvePositionTopics[position]}`;
-      latestReadings.set(topic, value);
       return enqueue(async () => {
-        const previous = positions.get(deviceTopic);
-        observe(deviceTopic, position, value, topic, observedAt);
-        await persistRange(deviceTopic, { previous });
-      }).catch(error => console.warn(`Could not update valve range for ${deviceTopic}: ${error.message}`));
+        observe(deviceKey, position, value, observedAt);
+        await persistRange(deviceKey);
+      }).catch(error => console.warn(`Could not update valve range for ${deviceKey}: ${error.message}`));
     },
     flush: () => pending
   };

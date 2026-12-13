@@ -650,6 +650,8 @@ For a manufacturer-specific attribute, include `manufacturer` as a number or a `
 
 ViLocal publishes read results and acknowledged write values to the attribute’s state topic. Send a `/read` request to check the value on the device after a write.
 
+ViLocal also retains each device's Zigbee network address in `<mqttBase>/<EUI>/vilocal_state`. After a restart, it can then send commands to a device right away, without waiting for the device to show up in the capture first.
+
 #### Floor Heating MQTT Topics
 
 For valve topics, append the `endpoint` (the ViCare zone number) as two hexadecimal digits to the controller serial. For example, endpoint / zone 5 on `AB-CD-EF-12-34-56-78-91` uses `AB-CD-EF-12-34-56-78-91-05`.
@@ -747,9 +749,9 @@ Leave **All entities** off so the group shows as on when any member is on. Leave
 - Valve Position shows how far the radiator valve is open. Target Valve Position shows the opening the thermostat is aiming for and is disabled by default in Home Assistant.
 - Lifetime Motor Steps shows the thermostat's lifetime motor movement counter.
 
-Home Assistant shows valve percentages once ViLocal has enough information to estimate the valve's range. The valve sensors show Unavailable while ViLocal is still learning, while the thermostat is calibrating, or when ViLocal's general MQTT availability topic reports it offline.
+Home Assistant shows valve percentages once ViLocal has enough information to estimate the valve's range, from the thermostat's next valve report on. The valve sensors show Unavailable while ViLocal is still learning, while the thermostat is calibrating, or when ViLocal's general MQTT availability topic reports it offline.
 
-ViLocal learns the valve's range by watching it open and close during everyday heating and retains the bounds in MQTT for restarts. Once the observed travel exceeds 500 motor steps, a reading that would stretch the range beyond 600 steps shifts it to include the new reading. For example, a reading of 90 shifts a learned range of 100–700 to 90–690.
+ViLocal learns the valve's range by watching it open and close during everyday heating and retains the bounds in MQTT for restarts, in the thermostat's `<mqttBase>/<EUI>/vilocal_state` topic. Once the observed travel exceeds 500 motor steps, a reading that would stretch the range beyond 600 steps shifts it to include the new reading. For example, a reading of 90 shifts a learned range of 100–700 to 90–690.
 
 When ViCare calibrates the valve, the thermostat moves through a series of positions called a calibration sweep. Watching this sweep helps ViLocal learn the range sooner.
 

@@ -23,7 +23,8 @@ import { toFormat as bufferFormat } from 'buffer-to-str';
 import { connectAsync as mqttConnect } from 'mqtt';
 import { process as processCap, addressTable } from 'zbtk/cap';
 import { pk } from 'zbtk/crypto';
-import { fromHex, toHex, reverseEndian } from 'zbtk/utils';
+import { fromHex, toHex, compareHex } from './utils.js';
+import { reverseEndian } from 'zbtk/utils';
 import { encodePacket } from 'ember-router';
 import { eui as formatEui } from 'zbtk/format';
 import { createRouterClient } from 'ember-router/client';
@@ -32,6 +33,7 @@ import { createActiveSniffer, formatShortAddr } from './active-sniffing.js';
 import { formatDeviceKey, parseDeviceKey } from './device-key.js';
 import { resolveLanguage, translations } from './localization.js';
 import { monitorValvePositions, valvePositionTemplates, valvePositionTopics } from './valve-positions.js';
+import { createDeviceStates, STATE_TOPIC } from './device-state.js';
 import packageJson from './package.json' with { type: 'json' };
 const VIESSMANN_MFG_CODE = 0x1221; // Viessmann Elektronik GmbH, for its manufacturer-specific attributes (the adapter is paired as Ubisys)
 
@@ -127,7 +129,18 @@ const mqttOptions = {
 
 // connect to MQTT broker
 const mqttClient = await mqttConnect(config.mqtt.url, mqttOptions);
-const valvePositions = await monitorValvePositions(mqttClient, mqttTopic, config.retain_state ?? false);
+const deviceStates = createDeviceStates(mqttClient, mqttTopic);
+const valvePositions = monitorValvePositions(deviceStates);
+// pre-populate zbtk's address table with the NWK addresses of the last run, so attributes and commands work right after a restart
+deviceStates.onRestore('addr', (deviceKey, formattedAddr) => {
+  const device = parseDeviceKey(deviceKey), addr = typeof formattedAddr === 'string' && fromHex(formattedAddr, /* reverse=*/true);
+  if (!device || device.endpoint !== undefined || addr?.length !== 2 || addr.readUInt16LE(0) >= 0xfff8) {
+    return;
+  }
+  const eui = fromHex(device.formattedEui, /* reverse=*/true), key = addr.toString('hex');
+  addressTable[key] || findDeviceAddr(eui) || (addressTable[key] = eui); // unless the capture already knows better
+});
+await deviceStates.subscribe();
 const mqttConnected = async () => {
   config.mqtt.online && await mqttClient.publishAsync(
     mqttAvailabilityTopic, `${true}`, { retain: true });
@@ -266,11 +279,11 @@ async function publishDevice(eui, type, id, options) {
       suggested_display_precision: 0,
       value_template: valvePositionTemplates.value,
       state_class: 'measurement',
-      json_attributes_topic: `${deviceTopic}/${valvePositionTopics.attributes}`,
+      json_attributes_topic: `${deviceTopic}/${STATE_TOPIC}`,
       json_attributes_template: valvePositionTemplates.attributes,
       availability_mode: 'all',
       availability: [...(discovery.availability ?? []), {
-        topic: `${deviceTopic}/${valvePositionTopics.attributes}`,
+        topic: `${deviceTopic}/${STATE_TOPIC}`,
         value_template: valvePositionTemplates.availability,
         payload_available: 'true',
         payload_not_available: 'false'
@@ -865,7 +878,7 @@ capEmitter.on('end', async () => {
   await mqttClient.end();
 });
 capEmitter.on('attribute', async function(attr, context) {
-  const { eui, cluster, packet, write } = context;
+  const { eui, addr, cluster, packet, write } = context;
   if (!eui || !cluster || !attr.id) {
     return;
   }
@@ -913,5 +926,15 @@ capEmitter.on('attribute', async function(attr, context) {
 
   if (type === TYPE_THERMOSTAT && attr.id.readUInt16BE(0) === 0x4003) { // External Window Open
     knownDevices.get(deviceKey).externalWindowOpen = attr.value; // known now, no need to poll it
+  }
+
+  // retain the device's NWK address for the next start, as it sent it itself (a write goes to where the sender believes it is)
+  const prevFormattedAddr = deviceStates.get(formattedEui, 'addr');
+  if (!write && (!prevFormattedAddr || compareHex(addr, prevFormattedAddr) !== 0)) {
+    // drop the previous address, e.g. after the device rejoined, so commands go to the new one
+    const prevAddr = prevFormattedAddr && fromHex(prevFormattedAddr, /* reverse=*/true).toString('hex');
+    prevAddr && addressTable[prevAddr]?.equals(fromHex(formattedEui, /* reverse=*/true)) && delete addressTable[prevAddr];
+    await deviceStates.set(formattedEui, 'addr', toHex(addr))
+      .catch(error => logger.warn(`Could not retain the address of ${formattedEui}: ${error.message}`));
   }
 });
