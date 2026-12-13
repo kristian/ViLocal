@@ -42,6 +42,7 @@ export function readIdentity(tokens) {
 const MAC_FCF = Buffer.from([0x61, 0x88]); // Data, PAN-id compression, ACK req, short dst+src
 const MAC_FC = { reserved: false, pan_id_compression: true, ack_request: true, pending: false, security: false, type: 1, src_addr_mode: 2, version: 0, dst_addr_mode: 2, ie_present: false, seqno_suppression: false };
 const NWK_FCF = Buffer.from([0x08, 0x02]); // Data, protocol version 2, secured, no source route
+const NWK_FCF_DISCOVER = Buffer.from([0x48, 0x02]); // the same, letting the routers on the way discover a route
 const NWK_FC = { discovery: 0, proto_version: 2, type: 0, end_device_initiator: false, ext_src: false, ext_dst: false, src_route: false, security: true, multicast: false };
 const NWK_RADIUS = 30;
 const APS_FCF = Buffer.from([0x40]); // Data, unicast, ACK req, no APS security
@@ -54,6 +55,7 @@ const MAC_FCF_BROADCAST = Buffer.from([0x41, 0x88]); // Data, PAN-id compression
 const MAC_BROADCAST = Buffer.from([0xff, 0xff]);
 const NWK_FCF_LINK_STATUS = Buffer.from([0x09, 0x12]); // Command, protocol version 2, secured, extended source
 const ALL_ROUTERS = Buffer.from([0xfc, 0xff]);
+const COORDINATOR = Buffer.from([0x00, 0x00]); // Vitoconnect
 const SEC_SCF = Buffer.from([0x28]); // key id 1 (network key), extended nonce
 const SEC_CONTROL = { verified_fc: 0, ext_nonce: true, key_id: 1, sec_level: 0 };
 
@@ -66,7 +68,7 @@ function uint16le(value) {
 // The MAC and NWK headers of a NWK-secured frame from this adapter; `nwk` adds the
 // payload (zbee_aps or a NWK command) and may override NWK header fields. A
 // `broadcast` goes to all neighbors and asks none of them for a MAC ACK.
-function secureFrame({ identity, dst16, nextHop = dst16, broadcast = false, networkKey, nwkCounter, keySeqno = 0, macSeqNo, nwkSeqNo, nwk }) {
+function secureFrame({ identity, dst16, nextHop = dst16, broadcast = false, discoverRoute = false, networkKey, nwkCounter, keySeqno = 0, macSeqNo, nwkSeqNo, nwk }) {
   const frame = {
     fcf: broadcast ? MAC_FCF_BROADCAST : MAC_FCF, fc: { ...MAC_FC, ack_request: !broadcast },
     seq_no: macSeqNo & 0xff,
@@ -74,7 +76,7 @@ function secureFrame({ identity, dst16, nextHop = dst16, broadcast = false, netw
     dst16: Buffer.from(broadcast ? MAC_BROADCAST : nextHop),
     src16: identity.src16,
     zbee_nwk: {
-      fcf: NWK_FCF, fc: { ...NWK_FC },
+      fcf: discoverRoute ? NWK_FCF_DISCOVER : NWK_FCF, fc: { ...NWK_FC, discovery: discoverRoute ? 1 : 0 },
       dst: Buffer.from(dst16),
       src: identity.src16,
       radius: NWK_RADIUS,
@@ -96,14 +98,15 @@ function secureFrame({ identity, dst16, nextHop = dst16, broadcast = false, netw
 // payload that attribute-commands.js already produces for the router path.
 // `dst16` is the NWK destination and `nextHop` the MAC destination (both
 // on-wire), e.g. the parent router of a sleepy end device. `apsAckRequest`
-// asks the device for an APS ACK (as the coordinator does). Instead of `zcl`,
+// asks the device for an APS ACK (as the coordinator does), and `discoverRoute`
+// lets the routers on the way discover a route to `dst16`. Instead of `zcl`,
 // a frame can carry a parsed zbee_zdp object (`zdp`), or be an APS ACK
 // (`apsAck`) of the APS counter `apsCounter`.
-export function buildFrame({ identity, dst16, nextHop = dst16, zcl, zdp, apsAck = false, cluster, profile, networkKey,
+export function buildFrame({ identity, dst16, nextHop = dst16, discoverRoute = false, zcl, zdp, apsAck = false, cluster, profile, networkKey,
   nwkCounter, apsCounter, keySeqno = 0, macSeqNo, nwkSeqNo, destinationEndpoint = 1, sourceEndpoint = 1, apsAckRequest = true }) {
   const ackRequest = apsAckRequest && !apsAck;
   return secureFrame({
-    identity, dst16, nextHop, networkKey, nwkCounter, keySeqno, macSeqNo, nwkSeqNo,
+    identity, dst16, nextHop, discoverRoute, networkKey, nwkCounter, keySeqno, macSeqNo, nwkSeqNo,
     nwk: {
       zbee_aps: {
         fcf: apsAck ? APS_FCF_ACK : ackRequest ? APS_FCF : APS_FCF_NO_ACK,
@@ -366,16 +369,33 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
     return emit(counters);
   }
 
+  // A router hands a frame to a router it has a link to, which routes it on. The adapter
+  // knows which routers hear it from their Link Status: if the parent a sleepy device
+  // polls does not list the adapter, or a router addressed directly is heard but does
+  // not list it, the frame goes to Vitoconnect, or else to the router with the best
+  // link to the adapter, among those listing it, which discovers the route on.
+  // Returns undefined to hand the frame to `hop` itself.
+  function relayFor(hop, parent) {
+    const heard = neighbors.get(hop.toString('hex'));
+    if (heard?.cost !== undefined || (!heard && !parent)) {
+      return undefined;
+    }
+    const listing = [...neighbors.values()].filter(neighbor => neighbor.cost !== undefined);
+    return (listing.find(neighbor => neighbor.address.equals(COORDINATOR)) ?? listing.sort((a, b) => a.cost - b.cost)[0])?.address;
+  }
+
   // Build the next attempt of a command and hand it to `emit` (see reserve()).
   async function buildAttempt(command, now, emit = info => info) {
     const poll = parents.get(command.dst16.toString('hex'));
-    const nextHop = poll?.parent ?? command.dst16; // routers and rx-on devices are addressed directly
+    const hop = poll?.parent ?? command.dst16; // routers and rx-on devices are addressed directly
+    const relay = relayFor(hop, poll !== undefined);
+    const nextHop = relay ?? hop;
     const attempt = ++command.attempts;
     return reserve(command.apsCounter === undefined, counters => {
       command.apsCounter ??= counters.apsCounter; // all attempts of a command share its APS counter
       const { nwkCounter: useNwk, macSeqNo: useMacSeqNo, nwkSeqNo: useNwkSeqNo } = counters;
       const frame = buildFrame({
-        identity, dst16: command.dst16, nextHop, zcl: command.zcl, cluster: command.cluster, profile: command.profile, networkKey: key,
+        identity, dst16: command.dst16, nextHop, discoverRoute: relay !== undefined, zcl: command.zcl, cluster: command.cluster, profile: command.profile, networkKey: key,
         nwkCounter: useNwk, apsCounter: command.apsCounter, macSeqNo: useMacSeqNo, nwkSeqNo: useNwkSeqNo, destinationEndpoint: command.endpoint,
         apsAckRequest: command.apsAckRequest
       });
@@ -384,7 +404,7 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
       return emit({
         frame, label: command.label, attempt, attempts: resends + 1,
         nwkCounter: useNwk, apsCounter: command.apsCounter, macSeqNo: useMacSeqNo, nwkSeqNo: useNwkSeqNo,
-        dst16: command.dst16, nextHop, viaParent: poll !== undefined, lastPollMs: poll && now - poll.at
+        dst16: command.dst16, nextHop, viaParent: poll !== undefined, lastPollMs: poll && now - poll.at, relayFor: relay && hop
       });
     });
   }

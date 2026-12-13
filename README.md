@@ -476,7 +476,7 @@ ViLocal supports three ways to get a command onto the ViCare network. All of the
   - See [Shared Capture and Write Adapter](#shared-capture-and-write-adapter).
 - **One adapter, active sniffing.** A single adapter captures and sends at the same time: ViLocal passes each command to `ember-sniff`, which sends it without interrupting the capture.
   - *Pros:* needs only one adapter and never stops capturing, so the write and its response are observed without a gap and no mode switch is involved.
-  - *Cons:* the adapter sends without Ember Router's help, so each command must reach the next router, or the device itself, in direct radio range of the adapter. ViLocal resends commands it does not see delivered, but the adapter cannot answer the network while sniffing. Requires a token backup of the adapter and is experimental.
+  - *Cons:* the adapter sends without Ember Router's help, so each command must reach the device itself, or a router, in direct radio range of the adapter. ViLocal resends commands it does not see delivered, but the adapter cannot answer the network while sniffing. Requires a token backup of the adapter and is experimental.
   - See [Single Adapter via Active Sniffing](#single-adapter-via-active-sniffing).
 
 If you have a spare adapter, prefer two adapters. With a single adapter, choose active sniffing when uninterrupted capture matters and your devices are within direct range, or Ember Router shared mode when you need its routing and delivery confirmation.
@@ -629,7 +629,7 @@ The adapter stays registered as a router with Vitoconnect, so ViLocal does what 
 
 The radio cannot acknowledge messages while sniffing, so the network still repeats each message to the adapter a few times, and the devices may look for a new route to the adapter now and then.
 
-ViLocal sends each command a single hop. Battery-powered thermostats receive messages through a nearby router, so ViLocal hands a thermostat's command to the router it last saw the thermostat use, and sends to other devices directly. That router or device must be within direct radio range of the adapter. After startup, ViLocal needs to see some traffic from a device before it can reach it, so allow a few minutes.
+ViLocal sends each command a single hop. Battery-powered thermostats receive messages through a nearby router, so ViLocal hands a thermostat's command to the router it last saw the thermostat use, and sends to other devices directly. If that router does not list the adapter in its Link Status, so it does not hear the adapter, ViLocal hands the command to Vitoconnect, or another router that hears the adapter, to route it on, as a router does. The device, or one router, must be within direct radio range of the adapter. After startup, ViLocal needs to see some traffic from a device before it can reach it, so allow a few minutes.
 
 ViLocal watches the capture to see whether each command arrives and resends it up to twice if it does not. A newer command for the same setting replaces an older one that is still pending, so an older value never overwrites a newer one. A sent command is a *requested* change until the thermostat reports the new value. Enable `optimistic_climate_control = true` so Home Assistant shows the requested setpoint immediately. Active sniffing is experimental; verify on your adapter and firmware.
 

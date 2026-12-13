@@ -923,3 +923,42 @@ test('the Link Status lists every router heard, with the cost a router reports o
   await sleep(60);
   assert.equal(frames().length, stopped);
 });
+
+test('a frame for a parent that does not list the adapter goes to a router that does, which discovers the route on', async () => {
+  const { sniffer } = await freshSniffer();
+  sniffer.observe(poll);
+  const direct = await sniffer.build({ addr: CHILD_ADDR, payload: SETPOINT_ZCL, cluster: 0x0201 });
+  assert.equal(direct.nextHop.toString('hex'), PARENT.toString('hex')); // no router lists the adapter yet
+  assert.equal(direct.relayFor, undefined);
+
+  sniffer.observe(linkStatusOf(router, [{ address: US, cost: 3 }]));
+  sniffer.observe(linkStatusOf({ ...router, src16: PARENT }, [{ address: ROUTER, cost: 1 }])); // heard, but does not list the adapter
+  const viaRouter = await sniffer.build({ addr: CHILD_ADDR, payload: SETPOINT_ZCL, cluster: 0x0201 });
+  assert.equal(viaRouter.nextHop.toString('hex'), ROUTER.toString('hex'));
+  assert.equal(viaRouter.relayFor.toString('hex'), PARENT.toString('hex'));
+
+  sniffer.observe(linkStatusOf({ ...router, src16: COORDINATOR }, [{ address: US, cost: 5 }])); // Vitoconnect is preferred
+  const viaCoordinator = await sniffer.build({ addr: CHILD_ADDR, payload: SETPOINT_ZCL, cluster: 0x0201 });
+  pk(TEST_KEY);
+  const p = parse(viaCoordinator.frame, 'wpan');
+  assert.equal(p.dst16.toString('hex'), '0000');             // MAC: Vitoconnect
+  assert.equal(p.zbee_nwk.dst.toString('hex'), '3412');      // NWK: the device itself
+  assert.equal(p.zbee_nwk.fcf.toString('hex'), '4802');      // route discovery enabled
+  assert.ok(p.zbee_nwk.zbee_aps.zbee_zcl, 'frame did not decrypt');
+
+  sniffer.observe(linkStatusOf({ ...router, src16: PARENT }, [{ address: US, cost: 2 }], 2)); // the parent now lists the adapter
+  const again = await sniffer.build({ addr: CHILD_ADDR, payload: SETPOINT_ZCL, cluster: 0x0201 });
+  assert.equal(again.nextHop.toString('hex'), PARENT.toString('hex'));
+  assert.equal(parse(again.frame, 'wpan').zbee_nwk.fcf.toString('hex'), '0802'); // as validated on air
+});
+
+test('a device addressed directly is relayed only if it is a router heard not listing the adapter', async () => {
+  const { sniffer } = await freshSniffer();
+  sniffer.observe(linkStatusOf(router, [{ address: US, cost: 3 }]));
+  const unheard = await sniffer.build({ addr: CHILD_ADDR, payload: SETPOINT_ZCL, cluster: 0x0201 }); // e.g. an rx-on end device
+  assert.equal(unheard.nextHop.toString('hex'), CHILD.toString('hex'));
+
+  sniffer.observe(linkStatusOf({ ...router, src16: CHILD }, [{ address: ROUTER, cost: 1 }]));
+  const heard = await sniffer.build({ addr: CHILD_ADDR, payload: SETPOINT_ZCL, cluster: 0x0201 });
+  assert.equal(heard.nextHop.toString('hex'), ROUTER.toString('hex'));
+});

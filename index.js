@@ -627,8 +627,10 @@ if (passThrough) {
       readAfterWrite: config.active_sniffing?.read_after_write ?? true,
       // every frame, including resends, goes to ember-sniff; the command pipe stays a pure data channel: one hex frame per line.
       // routine frames, such as answers to requests, are logged at verbose
-      transmit: (frame, { label, attempt, attempts, nwkCounter, macSeqNo, nwkSeqNo, dst16, nextHop, viaParent, lastPollMs, route, routine }) => {
-        route ??= viaParent
+      transmit: (frame, { label, attempt, attempts, nwkCounter, macSeqNo, nwkSeqNo, dst16, nextHop, viaParent, lastPollMs, relayFor, route, routine }) => {
+        route ??= relayFor
+          ? `MAC next hop ${formatShortAddr(nextHop)} (to route on, as ${viaParent ? `the polling parent ${formatShortAddr(relayFor)} of ${formatShortAddr(dst16)}` : formatShortAddr(relayFor)} does not list this adapter in its Link Status)`
+          : viaParent
           ? `MAC next hop ${formatShortAddr(nextHop)} (polling parent of ${formatShortAddr(dst16)}, last poll ${(lastPollMs / 1000).toFixed(1)} s ago)`
           : `MAC next hop ${formatShortAddr(nextHop)} (direct: no poll from ${formatShortAddr(dst16)} seen)`;
         passThroughOutput.write(frame.toString('hex') + '\n', error => {
