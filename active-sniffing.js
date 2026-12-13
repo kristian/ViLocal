@@ -17,6 +17,9 @@ function tokenFor(tokens, nvm3Key) {
   if (!data) {
     throw new Error(`Token backup is missing NVM3 key 0x${nvm3Key.toString(16).padStart(8, '0')}.`);
   }
+  if (!data.length) { // e.g. a backup taken with zigbee-herdsman before 11.4.0 from EmberZNet 9 firmware
+    throw new Error(`Token backup holds no data for NVM3 key 0x${nvm3Key.toString(16).padStart(8, '0')}.`);
+  }
   return data;
 }
 

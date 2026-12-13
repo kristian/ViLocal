@@ -56,6 +56,11 @@ test('readIdentity reads the identity from the supplied token backup, nothing ha
   assert.equal(id.channel, 0x0f);
 });
 
+test('readIdentity refuses a token backup whose tokens hold no data', () => {
+  const empty = parseTokens(backupHex()).map(token => ({ ...token, arraySize: 0, data: Buffer.alloc(0) }));
+  assert.throws(() => readIdentity(empty), /Token backup holds no data for NVM3 key 0x0001ee64\./);
+});
+
 test('buildFrame produces a valid NWK-secured setpoint frame that decrypts', () => {
   const id = readIdentity(parseTokens(backupHex()));
   const frame = buildFrame({
