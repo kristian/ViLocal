@@ -447,7 +447,8 @@ export async function createActiveSniffer({ tokenFile, stateFile = tokenFile, ne
     }
     if (command.attempts > resends) {
       settle(command);
-      log.warn(`Active sniffing: giving up on ${command.label} after ${command.attempts} attempts (${reason})`);
+      const acked = submitted.some(sent => sent.command === command && sent.acked);
+      log.warn(`Active sniffing: giving up on ${command.label} after ${command.attempts} attempts (${reason}${acked ? '' : ', and no MAC ACK captured for any of them'})`);
       return;
     }
     log.info(`Active sniffing: resending ${command.label} (attempt ${command.attempts + 1} of ${resends + 1}) after ${reason}`);

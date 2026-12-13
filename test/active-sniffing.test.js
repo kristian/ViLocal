@@ -391,10 +391,19 @@ test('without a relay or reply a send is resent after the delivery timeout, and 
   assert.deepEqual(logs, [
     'Active sniffing: resending 0x0201/0x0012 for the test device (attempt 2 of 3) after no relay or reply within 0.03 s',
     'Active sniffing: resending 0x0201/0x0012 for the test device (attempt 3 of 3) after no relay or reply within 0.03 s',
-    'Active sniffing: giving up on 0x0201/0x0012 for the test device after 3 attempts (no relay or reply within 0.03 s)'
+    'Active sniffing: giving up on 0x0201/0x0012 for the test device after 3 attempts (no relay or reply within 0.03 s, and no MAC ACK captured for any of them)'
   ]);
   const backup = parseTokens(await readFile(file, 'utf8'));
   assert.equal(tokenData(backup, NONCE).readUInt32LE(0), 7267);
+});
+
+test('giving up does not claim missing MAC ACKs once the next hop acknowledged an attempt', async () => {
+  const { sniffer, sent, logs } = await sendingSniffer({ deliveryTimeoutMs: 30 });
+  sniffer.observe(poll);
+  await sniffer.send(SEND);
+  sniffer.observe({ type: 'WPAN_ACK', packet: { seq_no: sent[0].macSeqNo } }); // the parent only queued it
+  await until(() => logs.some(line => line.includes('giving up')), 'giving up');
+  assert.equal(logs.at(-1), 'Active sniffing: giving up on 0x0201/0x0012 for the test device after 3 attempts (no relay or reply within 0.03 s)');
 });
 
 test('a newer write of the same attribute supersedes a pending one, so an older value is never resent over it', async () => {
