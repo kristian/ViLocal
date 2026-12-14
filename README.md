@@ -772,9 +772,8 @@ ViLocal reads all state from captured traffic, so every capture device the ZigBe
 | --- | :---: | :---: | :---: |
 | [Ubisys IEEE 802.15.4 Wireshark USB Stick](https://github.com/kristian/zbtk/blob/main/docs/tested-capture-devices.md#ubisys-ieee-802154-wireshark-usb-stick) | ✅ | ➖ | ➖ |
 | [Generic CC2531 Dongle w/ TI Sniffer Firmware](https://github.com/kristian/zbtk/blob/main/docs/tested-capture-devices.md#generic-cc2531-dongle-w-ti-sniffer-firmware) | ✅ | ➖ | ➖ |
-| [SMLIGHT SLZB-06M](https://github.com/kristian/zbtk/blob/main/docs/tested-capture-devices.md#smlight-slzb-06m-ethernet-dongle) | ✅ | ✅ | ✅ |
-| SMLIGHT SLZB-06MU | ✅ | ✅ | ❔ |
-| [Home Assistant Connect ZBT-1 (SkyConnect)](https://github.com/kristian/zbtk/blob/main/docs/tested-capture-devices.md#home-assistant-connect-zbt-1-skyconnect) | ✅ | ✅ | ❔ |
+| [SMLIGHT SLZB-06M / SLZB-06MU](https://github.com/kristian/zbtk/blob/main/docs/tested-capture-devices.md#smlight-slzb-06m--slzb-06mu-ethernet-dongle) | ✅ | ✅ | ✅ |
+| [Home Assistant Connect ZBT-1 (SkyConnect)](https://github.com/kristian/zbtk/blob/main/docs/tested-capture-devices.md#home-assistant-connect-zbt-1-skyconnect) | ✅ | ✅ | ✅ |
 | [SONOFF Dongle Plus MG24](https://github.com/kristian/zbtk/blob/main/docs/tested-capture-devices.md#sonoff-dongle-plus-mg24) | ✅ | ✅ | ✅ |
 
 ✅ tested and working · ❌ tested and not working · ❔ not tested yet · ➖ not supported: not an EmberZNet adapter, but it can capture next to a separate Ember Router adapter
