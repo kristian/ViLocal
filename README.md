@@ -466,6 +466,8 @@ The [minimal set-up](#minimal-set-up) is all most users need. This section descr
 
 ViLocal supports three ways to get a command onto the ViCare network. All of them keep passive capture as the source of truth for state; they differ in how the command is transmitted.
 
+![The three write modes: two adapters with Ember Router, one adapter shared by ember-sniff and Ember Router, and one adapter with active sniffing, showing how captured traffic and commands flow between Home Assistant, ViLocal with zbtk, ember-sniff, Ember Router and the adapter's NCP, which needs the coordinator firmware. With Ember Router, the NCP encrypts and routes each command and Ember Router runs the router logic in software; with a shared adapter, only one of ember-sniff and Ember Router uses it at a time; with active sniffing, zbtk encrypts each command and ViLocal runs the router logic](write-modes.svg)
+
 - **Two adapters (Ember Router).** One adapter sniffs, a second runs `ember-router` as a joined router. Both run continuously.
   - *Pros:* the most robust and lowest-latency option; capture is never interrupted, so write responses are observed immediately; Ember Router handles routing, retries and delivery confirmation, and reports whether a write succeeded. Not experimental.
   - *Cons:* needs a second EmberZNet adapter. Ember Router runs the adapter's coordinator firmware as a router, which might [cause issues](https://github.com/Nerivec/ember-zli/wiki/Router) in long-term operation.

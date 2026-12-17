@@ -1,0 +1,248 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 1025" width="960" height="1025" role="img" aria-labelledby="title desc">
+  <title id="title">ViLocal write modes</title>
+  <desc id="desc">How captured traffic and commands flow between Home Assistant, ViLocal with zbtk, ember-sniff, Ember Router and the network co-processor (NCP) of an EmberZNet adapter, in the three write modes. With two adapters, or one shared adapter, the router logic runs in software in Ember Router and the route logic on the chip, which also encrypts each command; with a shared adapter, a switch gives the adapter to ember-sniff or, while it sends a command, to Ember Router. With active sniffing, zbtk in ViLocal encrypts each command, ViLocal runs the router logic, and the sniffing NCP sends the frame as it is, a single hop. The adapter has to run its coordinator (NCP) firmware, not a router firmware.</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #1f2328; }
+    .title { font-size: 20px; font-weight: 600; }
+    .row-title { font-size: 15px; font-weight: 600; }
+    .note { font-size: 12px; fill: #59636e; }
+    .comment { font-size: 11.5px; fill: #59636e; }
+    .small { font-size: 11px; fill: #59636e; }
+    .box { font-size: 13px; font-weight: 600; text-anchor: middle; }
+    .tool { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; text-anchor: middle; }
+    .center { text-anchor: middle; }
+    .mode { font-size: 10px; fill: #ffffff; text-anchor: middle; }
+    .router { font-size: 10.5px; fill: #bc4c00; text-anchor: middle; }
+    .state { font-size: 11px; fill: #0969da; text-anchor: middle; paint-order: stroke; stroke: #f6f8fa; stroke-width: 4px; stroke-linejoin: round; }
+    .command { font-size: 11px; fill: #bc4c00; text-anchor: middle; paint-order: stroke; stroke: #f6f8fa; stroke-width: 4px; stroke-linejoin: round; }
+    .inner { stroke: #ffffff; }
+    .flow-state { stroke: #0969da; stroke-width: 2; fill: none; marker-end: url(#arrow-state); }
+    .flow-command { stroke: #bc4c00; stroke-width: 2; fill: none; marker-end: url(#arrow-command); }
+    .both { marker-start: url(#arrow-command); }
+  </style>
+  <defs>
+    <marker id="arrow-state" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#0969da"/>
+    </marker>
+    <marker id="arrow-command" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#bc4c00"/>
+    </marker>
+    <!-- an EmberZNet adapter: connector, body, antenna and its network co-processor (NCP) -->
+    <g id="dongle">
+      <rect x="-8" y="12" width="8" height="16" rx="2" fill="#8c959f"/>
+      <line x1="110" y1="2" x2="110" y2="-13" stroke="#32383f" stroke-width="5" stroke-linecap="round"/>
+      <rect x="0" y="0" width="120" height="40" rx="8" fill="#32383f"/>
+    </g>
+    <!-- the NCP in use: its Zigbee stack and router logic -->
+    <g id="ncp">
+      <rect width="46" height="24" rx="3" fill="#d0d7de"/>
+      <text x="23" y="16.5" text-anchor="middle" style="font-size:11px;font-weight:700">NCP</text>
+    </g>
+    <!-- the NCP as a sniffer: only its radio is used -->
+    <g id="ncp-radio">
+      <rect x="0.75" y="0.75" width="44.5" height="22.5" rx="3" fill="none" stroke="#8c959f" stroke-width="1.5" stroke-dasharray="3 2"/>
+      <text x="23" y="16.5" text-anchor="middle" style="font-size:11px;font-weight:700;fill:#8c959f">NCP</text>
+    </g>
+    <clipPath id="right-half">
+      <rect x="23" y="0" width="23" height="24"/>
+    </clipPath>
+    <!-- the NCP of a shared adapter: a sniffer, or a router while it sends -->
+    <g id="ncp-shared">
+      <use href="#ncp-radio"/>
+      <use href="#ncp" clip-path="url(#right-half)"/>
+    </g>
+    <g id="home-assistant">
+      <rect x="34" y="76" width="76" height="132" rx="10" fill="#ffffff" stroke="#59636e"/>
+      <text class="box" x="72" y="135">Home</text>
+      <text class="box" x="72" y="151">Assistant</text>
+      <text class="small center" x="72" y="170">via MQTT</text>
+    </g>
+    <g id="host">
+      <rect x="160" y="46" width="406" height="176" rx="10" fill="#ffffff" stroke="#8c959f" stroke-dasharray="5 4"/>
+      <text class="small" x="174" y="63">host, e.g. a Raspberry Pi</text>
+    </g>
+    <g id="network">
+      <rect x="836" y="76" width="100" height="132" rx="10" fill="#dafbe1" stroke="#1a7f37"/>
+      <text class="box" x="886" y="99" style="font-size:12.5px">ViCare</text>
+      <text class="box" x="886" y="114" style="font-size:12.5px">Network</text>
+      <text class="small center" x="886" y="140" style="fill:#1f2328">Vitoconnect</text>
+      <text class="small center" x="886" y="156" style="fill:#1f2328">+ ViCare devices</text>
+      <text class="small center" x="886" y="172" style="font-size:10.5px">(thermostats, …)</text>
+    </g>
+    <!-- ViLocal, with zbtk decrypting and parsing the captured frames in every mode -->
+    <g id="vilocal">
+      <rect x="176" y="76" width="138" height="132" rx="8" fill="#ddf4ff" stroke="#0969da" stroke-width="1.5"/>
+      <text class="box" x="245" y="98" style="font-size:15px">ViLocal</text>
+      <rect x="188" y="108" width="114" height="38" rx="6" fill="#ffffff" stroke="#0969da"/>
+      <text class="tool" x="245" y="123" style="font-size:12px;font-weight:700">zbtk</text>
+      <text class="small center" x="245" y="138">decrypts, parses</text>
+    </g>
+    <!-- Home Assistant <-> ViLocal, the same in all modes -->
+    <g id="mqtt-flows">
+      <line class="flow-state" x1="175" y1="127" x2="112" y2="127"/>
+      <text class="state" x="143" y="119">state</text>
+      <line class="flow-command" x1="112" y1="157" x2="174" y2="157"/>
+      <text class="command" x="143" y="149">command</text>
+    </g>
+    <g id="ember-sniff">
+      <rect x="414" y="107" width="138" height="40" rx="8" fill="#ffffff" stroke="#59636e"/>
+      <text class="tool" x="483" y="131.5">ember-sniff</text>
+    </g>
+    <g id="ember-router-text">
+      <text class="tool" x="483" y="181">ember-router</text>
+      <text class="router" x="483" y="198">router logic in software</text>
+    </g>
+  </defs>
+
+  <rect width="960" height="1025" rx="16" fill="#ffffff"/>
+
+  <text class="title" x="40" y="44">ViLocal write modes</text>
+  <line class="flow-state" x1="350" y1="39" x2="382" y2="39"/>
+  <text class="note" x="390" y="43">captured traffic, the state</text>
+  <line class="flow-command" x1="576" y1="39" x2="608" y2="39"/>
+  <text class="note" x="616" y="43">command</text>
+  <rect x="686" y="29" width="46" height="20" rx="4" fill="#32383f"/>
+  <rect x="690" y="32" width="38" height="14" rx="2" fill="none" stroke="#8c959f" stroke-dasharray="3 2"/>
+  <text x="709" y="42.5" text-anchor="middle" style="font-size:9px;font-weight:700;fill:#8c959f">NCP</text>
+  <text class="note" x="740" y="43">only its radio is used</text>
+
+  <!-- adapter firmware -->
+  <rect x="20" y="70" width="920" height="135" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text class="row-title" x="40" y="97">Adapter firmware, for all write modes</text>
+  <use href="#dongle" x="52" y="140"/>
+  <use href="#ncp" x="62" y="148"/>
+  <circle cx="172" cy="140" r="11" fill="#1a7f37"/>
+  <path d="M166.5,140.5 L170.5,144.5 L178,136.5" fill="none" stroke="#ffffff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="200" y="140" style="font-size:13px;font-weight:600">Coordinator (NCP) firmware</text>
+  <text class="note" x="200" y="158">as shipped: the host controls it over EZSP,</text>
+  <text class="note" x="200" y="174">router logic in software and on chip</text>
+  <g opacity="0.45">
+    <use href="#dongle" x="520" y="140"/>
+    <use href="#ncp" x="530" y="148"/>
+  </g>
+  <line x1="510" y1="122" x2="650" y2="188" stroke="#cf222e" stroke-width="4" stroke-linecap="round"/>
+  <line x1="510" y1="188" x2="650" y2="122" stroke="#cf222e" stroke-width="4" stroke-linecap="round"/>
+  <text x="670" y="140" style="font-size:13px;font-weight:600;fill:#cf222e">Router firmware</text>
+  <text class="note" x="670" y="158">routes on its own, without the host:</text>
+  <text class="note" x="670" y="174">pairing and writing don't work</text>
+
+  <!-- 1: two adapters, Ember Router -->
+  <g transform="translate(0,225)">
+    <rect x="20" y="0" width="920" height="250" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
+    <circle cx="50" cy="25" r="11" fill="#1f2328"/>
+    <text x="50" y="29.5" text-anchor="middle" style="font-size:12.5px;font-weight:700;fill:#ffffff">1</text>
+    <text class="row-title" x="70" y="30">Two adapters · Ember Router</text>
+    <text class="note" x="920" y="30" text-anchor="end">capture never pauses · the router NCP encrypts and routes each command</text>
+    <use href="#home-assistant"/>
+    <use href="#host"/>
+    <use href="#network"/>
+    <use href="#vilocal"/>
+    <use href="#ember-sniff"/>
+    <rect x="414" y="162" width="138" height="46" rx="8" fill="#ffffff" stroke="#bc4c00"/>
+    <use href="#ember-router-text"/>
+    <use href="#dongle" x="650" y="107"/>
+    <use href="#ncp-radio" x="660" y="115"/>
+    <text class="mode" x="736" y="130.5">sniffer</text>
+    <use href="#dongle" x="650" y="165"/>
+    <use href="#ncp" x="660" y="173"/>
+    <text class="mode" x="736" y="188.5">router</text>
+    <text class="router" x="710" y="220">+ router logic on chip</text>
+    <use href="#mqtt-flows"/>
+    <line class="flow-state" x1="413" y1="127" x2="304" y2="127"/>
+    <text class="state inner" x="358" y="119">captured frames</text>
+    <line class="flow-command" x1="315" y1="185" x2="412" y2="185"/>
+    <text class="command inner" x="363" y="177">command</text>
+    <line class="flow-state" x1="641" y1="127" x2="554" y2="127"/>
+    <text class="state" x="597" y="119">frames</text>
+    <line class="flow-command both" x1="554" y1="185" x2="640" y2="185"/>
+    <text class="command" x="597" y="177">router traffic</text>
+    <line class="flow-state" x1="834" y1="127" x2="772" y2="127"/>
+    <text class="state" x="803" y="119">all traffic</text>
+    <line class="flow-command both" x1="772" y1="185" x2="834" y2="185"/>
+    <text class="command" x="803" y="177">as a router</text>
+    <text class="comment" x="40" y="240">Router traffic: ember-router hands each command to the NCP over EZSP and answers the network's requests to the router, such as Vitoconnect's checks.</text>
+  </g>
+
+  <!-- 2: one adapter, used by ember-sniff or Ember Router, one at a time -->
+  <g transform="translate(0,490)">
+    <rect x="20" y="0" width="920" height="250" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
+    <circle cx="50" cy="25" r="11" fill="#1f2328"/>
+    <text x="50" y="29.5" text-anchor="middle" style="font-size:12.5px;font-weight:700;fill:#ffffff">2</text>
+    <text class="row-title" x="70" y="30">One adapter · Ember Router, shared</text>
+    <text class="note" x="920" y="30" text-anchor="end">capture pauses about a second per command</text>
+    <use href="#home-assistant"/>
+    <use href="#host"/>
+    <use href="#network"/>
+    <use href="#vilocal"/>
+    <use href="#ember-sniff"/>
+    <rect x="414" y="162" width="138" height="46" rx="8" fill="#ffffff" stroke="#bc4c00" stroke-dasharray="4 3"/>
+    <use href="#ember-router-text"/>
+    <!-- the switch gives the adapter to ember-sniff, or to ember-router while it sends a command -->
+    <line x1="642" y1="156" x2="622" y2="156" stroke="#59636e" stroke-width="2"/>
+    <line x1="622" y1="156" x2="598" y2="129.5" stroke="#59636e" stroke-width="2.5" stroke-linecap="round"/>
+    <line x1="622" y1="156" x2="598" y2="182.5" stroke="#8c959f" stroke-width="1.5" stroke-dasharray="3 3"/>
+    <circle cx="622" cy="156" r="3.5" fill="#59636e"/>
+    <circle cx="596" cy="127" r="3.5" fill="#59636e"/>
+    <circle cx="596" cy="185" r="3.5" fill="#ffffff" stroke="#59636e" stroke-width="1.5"/>
+    <text class="small center" x="618" y="201" style="fill:#1f2328">switch</text>
+    <use href="#dongle" x="650" y="136"/>
+    <use href="#ncp-shared" x="660" y="144"/>
+    <text class="mode" x="736" y="153">sniffer /</text>
+    <text class="mode" x="736" y="166">router</text>
+    <text class="small center" x="710" y="192">one tool at a time</text>
+    <use href="#mqtt-flows"/>
+    <line class="flow-state" x1="413" y1="127" x2="304" y2="127"/>
+    <text class="state inner" x="358" y="119">captured frames</text>
+    <line class="flow-command" x1="315" y1="185" x2="412" y2="185"/>
+    <text class="command inner" x="363" y="177">command</text>
+    <line class="flow-state" x1="592" y1="127" x2="554" y2="127"/>
+    <text class="state" x="574" y="119">frames</text>
+    <line class="flow-command both" x1="554" y1="185" x2="591" y2="185" stroke-dasharray="4 3"/>
+    <text class="command" x="572" y="220">router traffic</text>
+    <line class="flow-state" x1="834" y1="148" x2="772" y2="148"/>
+    <text class="state" x="803" y="140">all traffic</text>
+    <line class="flow-command both" x1="772" y1="166" x2="834" y2="166"/>
+    <text class="command" x="803" y="183">as a router</text>
+    <text class="comment" x="40" y="240">Switch: the adapter serves one tool at a time. For each command, capture pauses while ember-router sends it and handles the router traffic, as in 1.</text>
+  </g>
+
+  <!-- 3: one adapter, active sniffing -->
+  <g transform="translate(0,755)">
+    <rect x="20" y="0" width="920" height="250" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
+    <circle cx="50" cy="25" r="11" fill="#1f2328"/>
+    <text x="50" y="29.5" text-anchor="middle" style="font-size:12.5px;font-weight:700;fill:#ffffff">3</text>
+    <text class="row-title" x="70" y="30">One adapter · active sniffing</text>
+    <text class="note" x="920" y="30" text-anchor="end">capture never pauses · each command goes a single hop</text>
+    <use href="#home-assistant"/>
+    <use href="#host"/>
+    <use href="#network"/>
+    <rect x="176" y="76" width="138" height="132" rx="8" fill="#ddf4ff" stroke="#0969da" stroke-width="1.5"/>
+    <text class="box" x="245" y="98" style="font-size:15px">ViLocal</text>
+    <rect x="188" y="108" width="114" height="52" rx="6" fill="#ffffff" stroke="#0969da"/>
+    <text class="tool" x="245" y="123" style="font-size:12px;font-weight:700">zbtk</text>
+    <text class="small center" x="245" y="138">decrypts, parses,</text>
+    <text class="router" x="245" y="152">encrypts, builds</text>
+    <text class="router" x="245" y="182">router logic</text>
+    <text class="router" x="245" y="196">in software</text>
+    <rect x="414" y="114" width="138" height="56" rx="8" fill="#ffffff" stroke="#59636e"/>
+    <text class="tool" x="483" y="146.5">ember-sniff</text>
+    <use href="#dongle" x="650" y="122"/>
+    <use href="#ncp-radio" x="660" y="130"/>
+    <text class="mode" x="736" y="145.5">sniffer</text>
+    <text class="small center" x="710" y="178">sends frames as they are</text>
+    <use href="#mqtt-flows"/>
+    <line class="flow-state" x1="413" y1="127" x2="304" y2="127"/>
+    <text class="state inner" x="358" y="119">captured frames</text>
+    <line class="flow-command" x1="303" y1="152" x2="412" y2="152"/>
+    <text class="command inner" x="362" y="169">encrypted frames</text>
+    <line class="flow-state" x1="641" y1="135" x2="554" y2="135"/>
+    <text class="state" x="597" y="127">frames</text>
+    <line class="flow-command" x1="553" y1="150" x2="640" y2="150"/>
+    <text class="command" x="597" y="167">send</text>
+    <line class="flow-state" x1="834" y1="135" x2="772" y2="135"/>
+    <text class="state" x="803" y="127">all traffic</text>
+    <line class="flow-command" x1="771" y1="150" x2="834" y2="150"/>
+    <text class="command" x="803" y="167">single hop</text>
+    <text class="comment" x="40" y="240">ViLocal encrypts each command with zbtk and handles the router traffic itself. The adapter sends it as it is, a single hop, without router logic on chip.</text>
+  </g>
+</svg>
